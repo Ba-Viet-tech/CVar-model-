@@ -1,0 +1,1894 @@
+---
+title: "Code đã sửa"
+author: "Hoàng Nguyễn Bá Việt"
+date: "2026-09-24"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    number_sections: true
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE)
+```
+
+# Thư viện và dữ liệu
+
+## 1. Thư viện và các tham số chung
+
+```{r}
+library(quantmod)
+options(scipen = 999)
+
+# Danh sach 10 co phieu
+tickers <- c("NVDA", "AAPL", "MSFT", "GOOGL", "AMZN", "META", "AVGO", "TSLA", "ORCL", "BRK-B")
+so_co_phieu <- length(tickers)
+so_ma <- so_co_phieu
+
+# Danh muc ty trong deu
+w_deu <- rep(1 / so_co_phieu, so_co_phieu)
+names(w_deu) <- tickers
+
+# Khoang thoi gian nghien cuu
+start_date <- as.Date("2014-01-01")
+end_date <- as.Date("2026-08-01")
+
+# Moc chia TRAIN/TEST
+moc_chia <- as.Date("2022-01-01")
+
+# So phien giao dich trung binh trong mot nam
+so_phien_nam <- 252
+
+# Hai muc tin cay
+beta_chinh <- 0.95
+beta_phu <- 0.99
+cac_muc_tin_cay <- c(beta_chinh, beta_phu)
+
+# So kich ban Monte Carlo
+so_kich_ban_mc <- 100000
+so_kich_ban_backtest <- 20000
+
+# Do dai cua so backtesting
+cua_so_backtest <- 500
+
+# Cau hinh dung chung voi bai VaR (de so sanh cuoi cung):
+# - cua so uoc luong 500 ngay, 20000 kich ban Monte Carlo khi backtest
+# - ky vong mu = trung binh mau (Variance-Covariance, Student-t, Monte Carlo)
+# - Historical dung quantile(type = 1)
+# - loi suat danh muc dung simple return (loi_suat_danh_muc)
+
+# Ten hien thi tren bieu do (ten 4 phuong phap giu nguyen tieng Anh)
+ten_chuoi_hien_thi <- function(x) ifelse(x == "DANH_MUC_DEU", "Danh mục đều", x)
+
+# Tao truoc cac so ngau nhien
+set.seed(123)
+Z_tinh <- matrix(rnorm(so_kich_ban_mc * so_ma), nrow = so_kich_ban_mc, ncol = so_ma)
+Z_dong <- Z_tinh[1:so_kich_ban_backtest, , drop = FALSE]
+```
+
+## 2. Tải dữ liệu trực tiếp từ Yahoo Finance
+
+```{r}
+danh_sach_gia <- list()
+for (ma in tickers) {
+  cat("Dang tai du lieu:", ma, "\n")
+  du_lieu <- getSymbols(Symbols = ma, src = "yahoo", from = start_date, to = end_date, auto.assign = FALSE)
+  # Lay cot Adjusted Close
+  gia_dieu_chinh <- Ad(du_lieu)
+  colnames(gia_dieu_chinh) <- ma
+  danh_sach_gia[[ma]] <- gia_dieu_chinh
+}
+```
+
+## 3. Tạo bảng giá Adjusted Close
+
+```{r}
+# Ghep cac chuoi gia theo ngay giao dich chung
+bang_gia_xts <- Reduce(function(x, y) {
+    merge(x, y, all = FALSE)
+  }, danh_sach_gia)
+
+# Loai cac dong bi thieu
+bang_gia_xts <- na.omit(bang_gia_xts)
+
+# Lay ngay giao dich
+ngay_gia <- as.Date(index(bang_gia_xts))
+
+# Chuyen bang gia thanh ma tran
+bang_gia <- as.matrix(coredata(bang_gia_xts))
+storage.mode(bang_gia) <- "numeric"
+colnames(bang_gia) <- tickers
+
+if (any(bang_gia <= 0)) {
+  stop(paste("Bang gia co gia tri khong duong,", "khong the tinh log-return."))
+}
+
+cat("So ngay giao dich sau khi ghep theo Date:", nrow(bang_gia), "\n")
+```
+
+```{r}
+cat("Khoang du lieu:", format(ngay_gia[1]), "->", format(ngay_gia[length(ngay_gia)]), "\n")
+```
+
+```{r}
+head(bang_gia)
+```
+```{r kiem_tra_du_lieu_dau_vao}
+cat("So ngay gia:", nrow(bang_gia), "\n")
+cat("Ngay dau:", as.character(min(ngay_gia)), "\n")
+cat("Ngay cuoi:", as.character(max(ngay_gia)), "\n")
+
+# Một số giá Adjusted Close để đối chiếu giữa các lần Knit
+ngay_doi_chieu <- as.Date(c("2014-01-02", "2020-01-02",
+                            "2022-01-03", "2026-07-31"))
+vi_tri <- match(ngay_doi_chieu, ngay_gia)
+print(bang_gia[vi_tri[!is.na(vi_tri)], , drop = FALSE],
+      digits = 15)
+```
+## 4. Tính log-return và danh mục tỷ trọng đều
+
+```{r}
+# Log-return tung co phieu
+# g_it = ln(P_it / P_i,t-1)
+loi_suat <- diff(log(bang_gia))
+colnames(loi_suat) <- tickers
+ngay_loi_suat <- ngay_gia[-1]
+
+# Doi log-return sang simple return
+loi_suat_don <- exp(loi_suat) - 1
+
+# Simple return cua danh muc
+# Gia dinh tai can bang 10% moi ngay
+loi_suat_danh_muc_don <- as.numeric(loi_suat_don %*% w_deu)
+
+# Loi suat cua danh muc: dung simple return (thong nhat voi bai VaR)
+loi_suat_danh_muc <- loi_suat_danh_muc_don
+
+# Ghep 10 co phieu va danh muc
+tat_ca_loi_suat <- cbind(loi_suat, DANH_MUC_DEU = loi_suat_danh_muc)
+ten_chuoi <- colnames(tat_ca_loi_suat)
+cat("Khoang log-return:", format(min(ngay_loi_suat)), "->", format(max(ngay_loi_suat)), "\n")
+```
+
+## 5. Chia tập TRAIN và TEST
+
+```{r}
+vi_tri_chia <- which(ngay_loi_suat >= moc_chia)[1]
+if (is.na(vi_tri_chia) || vi_tri_chia <= 1) {
+  stop(paste("Moc chia TRAIN/TEST", "khong nam trong khoang du lieu."))
+}
+idx_train <- 1:(vi_tri_chia - 1)
+idx_test <- vi_tri_chia:nrow(loi_suat)
+ngay_train <- ngay_loi_suat[idx_train]
+ngay_test <- ngay_loi_suat[idx_test]
+
+# Log-return cua 10 co phieu
+loi_suat_train <- loi_suat[idx_train, , drop = FALSE]
+loi_suat_test <- loi_suat[idx_test, , drop = FALSE]
+
+# Loi suat cua danh muc (simple return)
+loi_suat_danh_muc_train <- loi_suat_danh_muc[idx_train]
+loi_suat_danh_muc_test <- loi_suat_danh_muc[idx_test]
+
+# Toan bo 11 chuoi
+tat_ca_loi_suat_train <- tat_ca_loi_suat[idx_train, , drop = FALSE]
+tat_ca_loi_suat_test <- tat_ca_loi_suat[idx_test, , drop = FALSE]
+
+# Kiem tra TRAIN co du cho cua so 500 ngay
+if (length(idx_train) < cua_so_backtest) {
+  stop(paste("Tap TRAIN chi co", length(idx_train), "quan sat, khong du cho cua so", cua_so_backtest,
+      "ngay."))
+}
+cat("Tap TRAIN:", length(idx_train), "ngay (", format(ngay_train[1]), "->",
+    format(ngay_train[length(ngay_train)]), ")\n")
+```
+
+```{r}
+cat("Tap TEST :", length(idx_test), "ngay (", format(ngay_test[1]), "->",
+    format(ngay_test[length(ngay_test)]), ")\n")
+```
+
+# Phân tích thống kê
+
+## 6. Các hàm thống kê mô tả
+
+```{r}
+tinh_skewness <- function(x) {
+  x <- as.numeric(x)
+  mu <- mean(x)
+  m2 <- mean((x - mu)^2)
+  m3 <- mean((x - mu)^3)
+  m3 / m2^(3 / 2)
+}
+tinh_kurtosis <- function(x) {
+  x <- as.numeric(x)
+  mu <- mean(x)
+  m2 <- mean((x - mu)^2)
+  m4 <- mean((x - mu)^4)
+  m4 / m2^2
+}
+tinh_max_drawdown <- function(x, la_log = TRUE) {
+  # la_log = TRUE: x la log-return (co phieu); FALSE: x la simple return (danh muc)
+  gia_tri_tich_luy <- if (la_log) exp(cumsum(x)) else cumprod(1 + x)
+  drawdown <- gia_tri_tich_luy / cummax(c(1, gia_tri_tich_luy))[-1L] - 1
+  min(drawdown)
+}
+```
+
+## 7. Bảng thống kê mô tả toàn mẫu
+
+```{r}
+thong_ke_mo_ta <- data.frame(Chuoi = ten_chuoi, Trung_binh_ngay = apply(tat_ca_loi_suat, 2, mean) * 100,
+    Do_lech_chuan_ngay = apply(tat_ca_loi_suat, 2, sd) * 100, Loi_suat_log_nam = apply(tat_ca_loi_suat, 2,
+    mean) * so_phien_nam * 100, Bien_dong_nam = apply(tat_ca_loi_suat, 2, sd) * sqrt(so_phien_nam) * 100,
+    Nho_nhat = apply(tat_ca_loi_suat, 2, min) * 100, Lon_nhat = apply(tat_ca_loi_suat, 2, max) * 100,
+    Skewness = apply(tat_ca_loi_suat, 2, tinh_skewness), Kurtosis = apply(tat_ca_loi_suat, 2, tinh_kurtosis),
+    Max_Drawdown = sapply(seq_len(ncol(tat_ca_loi_suat)), function(i) tinh_max_drawdown(tat_ca_loi_suat[, i],
+        la_log = (ten_chuoi[i] != "DANH_MUC_DEU"))) * 100)
+thong_ke_mo_ta[, -1] <- round(thong_ke_mo_ta[, -1], 4)
+print(thong_ke_mo_ta)
+```
+
+# Trực quan hóa dữ liệu
+
+## 8. Biểu đồ giá chuẩn hóa về 100
+
+```{r}
+gia_chuan_hoa <- sweep(bang_gia, 2, bang_gia[1, ], FUN = "/") * 100
+mau <- rainbow(length(tickers))
+matplot(ngay_gia, gia_chuan_hoa, type = "l", lty = 1, col = mau,
+    xlab = "Thời gian",
+    ylab = "Chỉ số giá, ngày đầu = 100",
+    main = "Diễn biến giá điều chỉnh của 10 cổ phiếu")
+legend("topleft", legend = tickers, col = mau, lty = 1, cex = 0.7, ncol = 2)
+```
+
+## 9. Biểu đồ log-return của từng cổ phiếu
+
+```{r}
+par(mfrow = c(2, 5), mar = c(3, 3, 3, 1))
+for (i in 1:length(tickers)) {
+  plot(ngay_loi_suat, loi_suat[, i] * 100, type = "l", col = mau[i],
+      xlab = "", ylab = "Lợi suất log (%)",
+      main = tickers[i])
+  abline(h = 0, col = "gray40", lty = 2)
+}
+```
+
+```{r}
+par(mfrow = c(1, 1))
+```
+
+## 10. Boxplot log-return
+
+```{r}
+par(mar = c(7, 4, 4, 2))
+boxplot(loi_suat * 100, names = tickers, las = 2, outline = FALSE, col = "lightblue",
+    ylab = "Lợi suất log hằng ngày (%)",
+    main = "Phân phối lợi suất log của 10 cổ phiếu")
+abline(h = 0, col = "red", lty = 2)
+```
+
+```{r}
+par(mar = c(5, 4, 4, 2))
+```
+
+## 11. Ma trận tương quan
+
+```{r}
+ma_tran_tuong_quan <- cor(loi_suat)
+heatmap(ma_tran_tuong_quan, Rowv = NA, Colv = NA, scale = "none", symm = TRUE, margins = c(8, 8),
+    col = colorRampPalette(c("darkblue", "white", "darkred"))(100),
+    main = "Ma trận tương quan lợi suất log")
+```
+
+## 12. Biến động trượt 60 ngày
+
+```{r}
+tinh_bien_dong_truot <- function(x, cua_so = 60) {
+  ket_qua <- rep(NA_real_, length(x))
+  for (i in cua_so:length(x)) {
+    ket_qua[i] <- sd(x[(i - cua_so + 1):i]) * sqrt(so_phien_nam)
+  }
+  ket_qua
+}
+bien_dong_truot <- apply(loi_suat, 2, tinh_bien_dong_truot, cua_so = 60)
+matplot(ngay_loi_suat, bien_dong_truot * 100, type = "l", lty = 1, col = mau,
+    xlab = "Thời gian",
+    ylab = "Biến động năm hóa (%)",
+    main = "Biến động trượt 60 ngày")
+legend("topright", legend = tickers, col = mau, lty = 1, cex = 0.65, ncol = 2)
+```
+
+## 13. Drawdown của danh mục tỷ trọng đều
+
+```{r}
+gia_tri_danh_muc <- cumprod(1 + loi_suat_danh_muc)
+drawdown_danh_muc <- gia_tri_danh_muc / cummax(c(1, gia_tri_danh_muc))[-1L] - 1
+plot(ngay_loi_suat, drawdown_danh_muc * 100, type = "l", col = "darkred",
+    xlab = "Thời gian",
+    ylab = "Mức sụt giảm - Drawdown (%)",
+    main = "Mức sụt giảm của danh mục tỷ trọng đều")
+abline(h = 0, col = "gray40", lty = 2)
+```
+
+# Kiểm định đặc điểm lợi suất
+
+## 14. Kiểm định Jarque–Bera
+
+```{r}
+kiem_dinh_jarque_bera <- function(x) {
+  x <- as.numeric(x)
+  n <- length(x)
+  S <- tinh_skewness(x)
+  K <- tinh_kurtosis(x)
+  JB <- n / 6 * (S^2 + (K - 3)^2 / 4)
+  p_value <- pchisq(JB, df = 2, lower.tail = FALSE)
+  c(JB = JB, P_value = p_value)
+}
+```
+
+## 15. Bảng kiểm định trên tập TRAIN
+
+```{r}
+bang_kiem_dinh <- data.frame()
+for (i in 1:ncol(tat_ca_loi_suat_train)) {
+  x <- tat_ca_loi_suat_train[, i]
+  jb <- kiem_dinh_jarque_bera(x)
+  ljung_return <- Box.test(x, lag = 20, type = "Ljung-Box")
+  ljung_squared <- Box.test(x^2, lag = 20, type = "Ljung-Box")
+  dong <- data.frame(Chuoi = colnames(tat_ca_loi_suat_train)[i], JB = unname(jb["JB"]),
+      JB_P_value = unname(jb["P_value"]), Ljung_Box_Return_P = ljung_return$p.value,
+      Ljung_Box_Squared_Return_P = ljung_squared$p.value)
+  bang_kiem_dinh <- rbind(bang_kiem_dinh, dong)
+}
+bang_kiem_dinh[, -1] <- round(bang_kiem_dinh[, -1], 6)
+print(bang_kiem_dinh)
+```
+
+## 16. ACF của lợi suất danh mục và lợi suất bình phương
+
+```{r}
+par(mfrow = c(1, 2))
+acf(loi_suat_danh_muc_train, lag.max = 30,
+    xlab = "Độ trễ (phiên)", ylab = "ACF",
+    main = "ACF lợi suất danh mục - TRAIN")
+acf(loi_suat_danh_muc_train^2, lag.max = 30,
+    xlab = "Độ trễ (phiên)", ylab = "ACF",
+    main = "ACF lợi suất bình phương - TRAIN")
+```
+
+```{r}
+par(mfrow = c(1, 1))
+```
+
+# Các phương pháp ước lượng VaR và CVaR
+
+## 17. VaR và CVaR thực nghiệm Rockafellar–Uryasev
+
+```{r}
+tinh_rui_ro_tu_loss <- function(loss, beta = 0.95) {
+  loss <- as.numeric(loss)
+  alpha <- as.numeric(quantile(loss, probs = beta, type = 1))
+  cvar <- alpha + mean(pmax(loss - alpha, 0)) / (1 - beta)
+  c(VaR = alpha, CVaR = cvar)
+}
+```
+
+## 18. Historical Simulation
+
+```{r}
+tinh_historical <- function(return_series, beta = 0.95) {
+  loss <- -as.numeric(return_series)
+  tinh_rui_ro_tu_loss(loss, beta)
+}
+```
+
+## 19. Phương sai–hiệp phương sai với phân phối Chuẩn
+
+```{r}
+tinh_normal <- function(return_series, beta = 0.95) {
+  return_series <- as.numeric(return_series)
+  mu <- mean(return_series)
+  sigma <- sd(return_series)
+  z_beta <- qnorm(beta)
+  var_normal <- -mu + sigma * z_beta
+  cvar_normal <- -mu + sigma * dnorm(z_beta) / (1 - beta)
+  c(VaR = var_normal, CVaR = cvar_normal)
+}
+```
+
+## 20. Ước lượng phân phối Student-t
+
+```{r}
+uoc_luong_student_t <- function(return_series) {
+  return_series <- as.numeric(return_series)
+  # Doi sang % de mu, scale, df cung bac do lon (tranh loi optim khong hoi tu, df ket o gia tri ban dau)
+  x <- return_series * 100
+  ham_am_log_likelihood <- function(par) {
+    mu <- par[1]
+    scale <- exp(par[2])
+    df <- 2.01 + exp(par[3])
+    -sum(dt((x - mu) / scale, df = df, log = TRUE) - log(scale))
+  }
+  ket_qua_fit <- optim(par = c(mean(x), log(sd(x)), log(4)), fn = ham_am_log_likelihood,
+      method = "Nelder-Mead", control = list(maxit = 5000, reltol = 1e-10))
+  if (ket_qua_fit$convergence != 0) {
+    warning("Uoc luong Student-t chua hoi tu.")
+  }
+  list(mu = ket_qua_fit$par[1] / 100, scale = exp(ket_qua_fit$par[2]) / 100,
+      df = 2.01 + exp(ket_qua_fit$par[3]),
+      log_likelihood = -ket_qua_fit$value + length(x) * log(100),
+      convergence = ket_qua_fit$convergence)
+}
+```
+
+## 21. VaR và CVaR Student-t
+
+```{r}
+tinh_student_t_tu_fit <- function(fit_t, beta = 0.95) {
+  q_beta <- qt(beta, df = fit_t$df)
+  var_t <- -fit_t$mu + fit_t$scale * q_beta
+  cvar_t <- -fit_t$mu + fit_t$scale * ((fit_t$df + q_beta^2) / (fit_t$df - 1)) * dt(q_beta,
+      df = fit_t$df) / (1 - beta)
+  c(VaR = var_t, CVaR = cvar_t)
+}
+tinh_student_t <- function(return_series, beta = 0.95) {
+  fit_t <- uoc_luong_student_t(return_series)
+  tinh_student_t_tu_fit(fit_t, beta)
+}
+```
+
+## 22. Monte Carlo cho một chuỗi log-return
+
+```{r}
+mo_phong_loss_mot_chuoi <- function(return_series, so_kich_ban = 100000, Z = NULL, seed = 123) {
+  return_series <- as.numeric(return_series)
+  if (is.null(Z)) {
+    set.seed(seed)
+    Z_su_dung <- rnorm(so_kich_ban)
+  } else {
+    Z <- as.numeric(Z)
+    if (length(Z) < so_kich_ban) {
+      stop(paste("Khong du so ngau nhien", "cho Monte Carlo."))
+    }
+    Z_su_dung <- Z[1:so_kich_ban]
+  }
+  return_mo_phong <- mean(return_series) + sd(return_series) * Z_su_dung
+  -return_mo_phong
+}
+```
+
+## 23. Monte Carlo có tương quan cho danh mục
+
+```{r}
+mo_phong_loss_danh_muc <- function(R, w, so_kich_ban = 100000, Z = NULL, seed = 123) {
+  R <- as.matrix(R)
+  mu <- colMeans(R)
+  sigma <- cov(R)
+  so_tai_san <- ncol(R)
+  ma_tran_cholesky <- chol(sigma)
+  if (is.null(Z)) {
+    set.seed(seed)
+    Z_su_dung <- matrix(rnorm(so_kich_ban * so_tai_san), nrow = so_kich_ban, ncol = so_tai_san)
+  } else {
+    Z <- as.matrix(Z)
+    if (nrow(Z) < so_kich_ban || ncol(Z) < so_tai_san) {
+      stop(paste("Kich thuoc Z khong du", "cho Monte Carlo danh muc."))
+    }
+    Z_su_dung <- Z[1:so_kich_ban, 1:so_tai_san, drop = FALSE]
+  }
+  return_mo_phong <- Z_su_dung %*% ma_tran_cholesky
+  return_mo_phong <- sweep(return_mo_phong, 2, mu, FUN = "+")
+  # Gop danh muc bang simple return
+  return_danh_muc_don <- as.numeric((exp(return_mo_phong) - 1) %*% w)
+  # Loss cua danh muc theo simple return
+  -return_danh_muc_don
+}
+```
+
+# CVaR tĩnh: ước lượng trên TRAIN và đánh giá trên TEST
+
+## 24. Tính toàn bộ kết quả từ tập TRAIN
+
+```{r}
+danh_sach_beta <- cac_muc_tin_cay
+ket_qua_rui_ro <- data.frame()
+for (j in 1:ncol(tat_ca_loi_suat_train)) {
+  ten_hien_tai <- colnames(tat_ca_loi_suat_train)[j]
+  x <- tat_ca_loi_suat_train[, j]
+  # Student-t chi can uoc luong mot lan
+  fit_t <- uoc_luong_student_t(x)
+  # Monte Carlo chi can mo phong mot lan
+  if (ten_hien_tai == "DANH_MUC_DEU") {
+    loss_mc <- mo_phong_loss_danh_muc(loi_suat_train, w_deu, so_kich_ban = so_kich_ban_mc, Z = Z_tinh)
+  } else {
+    loss_mc <- mo_phong_loss_mot_chuoi(x, so_kich_ban = so_kich_ban_mc, Z = Z_tinh[, j])
+  }
+  for (beta in danh_sach_beta) {
+    historical <- tinh_historical(x, beta)
+    normal <- tinh_normal(x, beta)
+    student_t <- tinh_student_t_tu_fit(fit_t, beta)
+    monte_carlo <- tinh_rui_ro_tu_loss(loss_mc, beta)
+    dong <- data.frame(Chuoi = rep(ten_hien_tai, 4), Muc_tin_cay = rep(beta, 4), Phuong_phap = c("Historical",
+        "Variance-Covariance", "Parametric Student-t", "Monte Carlo"), VaR = c(historical["VaR"],
+        normal["VaR"], student_t["VaR"], monte_carlo["VaR"]), CVaR = c(historical["CVaR"], normal["CVaR"],
+        student_t["CVaR"], monte_carlo["CVaR"]), DF_Student_t = c(NA, NA, fit_t$df, NA))
+    dong$Khoang_cach_CVaR_VaR <- dong$CVaR - dong$VaR
+    ket_qua_rui_ro <- rbind(ket_qua_rui_ro, dong)
+  }
+}
+ket_qua_rui_ro_phan_tram <- ket_qua_rui_ro
+ket_qua_rui_ro_phan_tram$VaR <- ket_qua_rui_ro_phan_tram$VaR * 100
+ket_qua_rui_ro_phan_tram$CVaR <- ket_qua_rui_ro_phan_tram$CVaR * 100
+ket_qua_rui_ro_phan_tram$Khoang_cach_CVaR_VaR <- ket_qua_rui_ro_phan_tram$Khoang_cach_CVaR_VaR * 100
+ket_qua_rui_ro_phan_tram[, 4:7] <- round(ket_qua_rui_ro_phan_tram[, 4:7], 4)
+cat("\nKET QUA UOC LUONG TU TAP TRAIN:\n")
+```
+
+```{r}
+print(ket_qua_rui_ro_phan_tram[, c("Chuoi", "Muc_tin_cay", "Phuong_phap", "CVaR",
+    "Khoang_cach_CVaR_VaR", "DF_Student_t")])
+```
+
+## 25. Chuyển kết quả sang bảng rộng
+
+```{r}
+tao_bang_so_sanh <- function(ket_qua, beta, chi_tieu = "CVaR") {
+  phuong_phap <- c("Historical", "Variance-Covariance", "Parametric Student-t", "Monte Carlo")
+  bang <- data.frame(Chuoi = ten_chuoi)
+  for (pp in phuong_phap) {
+    du_lieu_pp <- ket_qua[ket_qua$Muc_tin_cay == beta & ket_qua$Phuong_phap == pp, , drop = FALSE]
+    gia_tri <- du_lieu_pp[match(bang$Chuoi, du_lieu_pp$Chuoi), chi_tieu]
+    bang[[pp]] <- gia_tri * 100
+  }
+  bang[, -1] <- round(bang[, -1], 4)
+  bang
+}
+# CVaR la ket qua chinh
+bang_cvar_95 <- tao_bang_so_sanh(ket_qua_rui_ro, beta = beta_chinh, chi_tieu = "CVaR")
+bang_cvar_99 <- tao_bang_so_sanh(ket_qua_rui_ro, beta = beta_phu, chi_tieu = "CVaR")
+cat("\nBANG CVaR 95% - UOC LUONG TU TRAIN:\n")
+```
+
+```{r}
+print(bang_cvar_95)
+```
+
+```{r}
+cat("\nBANG CVaR 99% - UOC LUONG TU TRAIN:\n")
+```
+
+```{r}
+print(bang_cvar_99)
+```
+
+## 26. Biểu đồ CVaR 95% và 99%
+
+```{r}
+ma_tran_cvar_95 <- t(as.matrix(bang_cvar_95[, -1, drop = FALSE]))
+par(mar = c(9, 5, 4, 2))
+barplot(ma_tran_cvar_95, beside = TRUE,
+        names.arg = ten_chuoi_hien_thi(bang_cvar_95$Chuoi),
+        las = 2,
+        col = c("steelblue", "orange", "darkgreen", "purple"),
+        ylim = c(0, max(ma_tran_cvar_95) * 1.15),
+        ylab = "CVaR hằng ngày (%)",
+        main = "So sánh CVaR 95% theo bốn phương pháp - TRAIN",
+        cex.names = 0.7,
+        legend.text = rownames(ma_tran_cvar_95),
+        args.legend = list(x = "topright", cex = 0.7, bty = "n"))
+```
+
+```{r}
+par(mar = c(5, 4, 4, 2))
+```
+```{r cvar_99_train}
+ma_tran_cvar_99 <- t(as.matrix(bang_cvar_99[, -1, drop = FALSE]))
+
+par(mar = c(9, 5, 4, 2))
+barplot(ma_tran_cvar_99,
+        beside = TRUE,
+        names.arg = ten_chuoi_hien_thi(bang_cvar_99$Chuoi),
+        las = 2,
+        col = c("steelblue", "orange", "darkgreen", "purple"),
+        ylim = c(0, max(ma_tran_cvar_99) * 1.15),
+        ylab = "CVaR hằng ngày (%)",
+        main = "So sánh CVaR 99% theo bốn phương pháp - TRAIN",
+        cex.names = 0.7,
+        legend.text = rownames(ma_tran_cvar_99),
+        args.legend = list(x = "topright", cex = 0.7, bty = "n"))
+par(mar = c(5, 4, 4, 2))
+```
+## 27. So sánh VaR và CVaR 95% và 99% của danh mục
+
+```{r}
+ket_qua_danh_muc_95 <- ket_qua_rui_ro[ket_qua_rui_ro$Chuoi == "DANH_MUC_DEU" & ket_qua_rui_ro$Muc_tin_cay == beta_chinh,
+    , drop = FALSE]
+ma_tran_var_cvar <- rbind(VaR = ket_qua_danh_muc_95$VaR * 100, CVaR = ket_qua_danh_muc_95$CVaR * 100)
+colnames(ma_tran_var_cvar) <- ket_qua_danh_muc_95$Phuong_phap
+par(mar = c(9, 5, 4, 2))
+barplot(ma_tran_var_cvar, beside = TRUE, col = c("gray60", "darkred"),
+    ylim = c(0, max(ma_tran_var_cvar) * 1.15),
+    ylab = "Rủi ro hằng ngày (%)",
+    main = "VaR và CVaR 95% của danh mục - TRAIN", las = 2,
+    legend.text = c("VaR", "CVaR"),
+    args.legend = list(x = "topright", bty = "n"))
+par(mar = c(5, 4, 4, 2))
+```
+```{r var_cvar_99_danh_muc}
+ket_qua_danh_muc_99 <- ket_qua_rui_ro[
+  ket_qua_rui_ro$Chuoi == "DANH_MUC_DEU" &
+    ket_qua_rui_ro$Muc_tin_cay == beta_phu,
+  , drop = FALSE
+]
+
+ma_tran_var_cvar_99 <- rbind(
+  VaR = ket_qua_danh_muc_99$VaR * 100,
+  CVaR = ket_qua_danh_muc_99$CVaR * 100
+)
+colnames(ma_tran_var_cvar_99) <- ket_qua_danh_muc_99$Phuong_phap
+
+par(mar = c(9, 5, 4, 2))
+barplot(ma_tran_var_cvar_99,
+        beside = TRUE,
+        col = c("gray60", "darkred"),
+        ylim = c(0, max(ma_tran_var_cvar_99) * 1.15),
+        ylab = "Rủi ro hằng ngày (%)",
+        main = "VaR và CVaR 99% của danh mục - TRAIN",
+        las = 2,
+        legend.text = c("VaR", "CVaR"),
+        args.legend = list(x = "topright", bty = "n"))
+par(mar = c(5, 4, 4, 2))
+```
+## 28. Phân phối lợi suất danh mục trên TRAIN
+
+```{r}
+fit_t_danh_muc <- uoc_luong_student_t(loi_suat_danh_muc_train)
+mu_normal <- mean(loi_suat_danh_muc_train)
+sigma_normal <- sd(loi_suat_danh_muc_train)
+hist(loi_suat_danh_muc_train * 100, breaks = 50, probability = TRUE, col = "lightblue", border = "white",
+    xlab = "Lợi suất danh mục (%)",
+    ylab = "Mật độ",
+    main = "Phân phối lợi suất danh mục - TRAIN")
+curve(dnorm(x / 100, mean = mu_normal, sd = sigma_normal) / 100, add = TRUE, col = "red", lwd = 2)
+curve(dt((x / 100 - fit_t_danh_muc$mu) / fit_t_danh_muc$scale,
+    df = fit_t_danh_muc$df) / (100 * fit_t_danh_muc$scale), add = TRUE, col = "darkgreen", lwd = 2)
+legend("topright", legend = c("Thực nghiệm", "Phân phối chuẩn", "Student-t"), fill = c("lightblue", NA, NA),
+    border = c("white", NA, NA), lty = c(NA, 1, 1), col = c("lightblue", "red", "darkgreen"), lwd = c(NA, 2,
+    2), bty = "n")
+```
+
+## 29. QQ-plot Chuẩn và Student-t
+
+```{r}
+par(mfrow = c(1, 2))
+qqnorm(loi_suat_danh_muc_train,
+       xlab = "Phân vị chuẩn lý thuyết",
+       ylab = "Phân vị lợi suất thực tế",
+       main = "Biểu đồ QQ với phân phối chuẩn - TRAIN")
+qqline(loi_suat_danh_muc_train, col = "red", lwd = 2)
+xac_suat <- ppoints(length(loi_suat_danh_muc_train))
+phan_vi_t_ly_thuyet <- qt(xac_suat, df = fit_t_danh_muc$df)
+loi_suat_chuan_hoa_t <- sort((loi_suat_danh_muc_train - fit_t_danh_muc$mu) / fit_t_danh_muc$scale)
+plot(phan_vi_t_ly_thuyet, loi_suat_chuan_hoa_t, pch = 16, cex = 0.5,
+    xlab = "Phân vị Student-t lý thuyết",
+    ylab = "Phân vị lợi suất chuẩn hóa thực tế",
+    main = "Biểu đồ QQ với phân phối Student-t - TRAIN")
+abline(a = 0, b = 1, col = "darkgreen", lwd = 2)
+```
+
+```{r}
+par(mfrow = c(1, 1))
+```
+
+## 30. So sánh AIC của Chuẩn và Student-t
+
+```{r}
+# Do lech chuan MLE dung cho log-likelihood
+sigma_normal_mle <- sqrt(mean((loi_suat_danh_muc_train - mu_normal)^2))
+log_likelihood_normal <- sum(dnorm(loi_suat_danh_muc_train, mean = mu_normal, sd = sigma_normal_mle,
+    log = TRUE))
+AIC_normal <- 2 * 2 - 2 * log_likelihood_normal
+AIC_student_t <- 2 * 3 - 2 * fit_t_danh_muc$log_likelihood
+bang_aic <- data.frame(Phan_phoi = c("Normal", "Student-t"), AIC = c(AIC_normal, AIC_student_t))
+bang_aic$AIC <- round(bang_aic$AIC, 4)
+print(bang_aic)
+```
+## Đánh giá và kết luận cho CVaR tĩnh
+
+Ở phần tĩnh, mỗi phương pháp ước lượng một cặp VaR–CVaR từ TRAIN
+và giữ nguyên cặp giá trị đó trong toàn bộ tập TEST. Việc CVaR
+ước lượng cao hơn chỉ thể hiện mức lỗ đuôi dự báo cao hơn;
+nó không tự chứng minh phương pháp dự báo chính xác hơn.
+
+
+```{r danh_gia_cvar_tinh}
+loss_tinh_test <- -as.numeric(loi_suat_danh_muc_test)
+n_tinh <- length(loss_tinh_test)
+
+bang_tinh <- ket_qua_rui_ro[
+  ket_qua_rui_ro$Chuoi == "DANH_MUC_DEU" &
+    ket_qua_rui_ro$Muc_tin_cay %in% cac_muc_tin_cay,
+  c("Muc_tin_cay", "Phuong_phap", "VaR", "CVaR"),
+  drop = FALSE
+]
+
+stopifnot(
+  nrow(bang_tinh) == 4L * length(cac_muc_tin_cay),
+  n_tinh == length(ngay_test),
+  all(is.finite(loss_tinh_test)),
+  all(bang_tinh$CVaR > 0),
+  all(bang_tinh$CVaR >= bang_tinh$VaR)
+)
+
+# Kupiec: tỷ lệ ngày thực tế vượt VaR tĩnh
+kupiec_tinh <- function(k, n, beta) {
+  p0 <- 1 - beta
+  p_mau <- k / n
+  log_hang <- function(so_lan, p) {
+    if (so_lan == 0) 0 else so_lan * log(p)
+  }
+  log_h0 <- log_hang(k, p0) + log_hang(n - k, 1 - p0)
+  log_h1 <- log_hang(k, p_mau) + log_hang(n - k, 1 - p_mau)
+  LR <- max(0, 2 * (log_h1 - log_h0))
+  pchisq(LR, df = 1, lower.tail = FALSE)
+}
+
+bang_tinh$So_ngay_vuot <- vapply(
+  bang_tinh$VaR,
+  function(q) sum(loss_tinh_test > q),
+  integer(1)
+)
+bang_tinh$Ty_le_vuot <- bang_tinh$So_ngay_vuot / n_tinh
+
+bang_tinh$P_Kupiec <- mapply(
+  function(k, beta) kupiec_tinh(k, n_tinh, beta),
+  bang_tinh$So_ngay_vuot,
+  bang_tinh$Muc_tin_cay
+)
+
+# Z2: kiểm tra lỗ đuôi trên toàn bộ ngày TEST
+bang_tinh$Z2_AS <- vapply(seq_len(nrow(bang_tinh)), function(i) {
+  q <- bang_tinh$VaR[i]
+  cvar <- bang_tinh$CVaR[i]
+  beta <- bang_tinh$Muc_tin_cay[i]
+
+  sum(loss_tinh_test[loss_tinh_test > q]) /
+    (n_tinh * (1 - beta) * cvar) - 1
+}, numeric(1))
+
+# FZ0: điểm trung bình của cặp VaR–CVaR; thấp hơn là tốt hơn về điểm
+bang_tinh$FZ0_TB <- vapply(seq_len(nrow(bang_tinh)), function(i) {
+  q <- bang_tinh$VaR[i]
+  cvar <- bang_tinh$CVaR[i]
+  beta <- bang_tinh$Muc_tin_cay[i]
+
+  mean(
+    (loss_tinh_test > q) * (loss_tinh_test - q) /
+      ((1 - beta) * cvar) +
+      q / cvar + log(cvar) - 1
+  )
+}, numeric(1))
+
+# Tạo lại đúng 100.000 kịch bản TRAIN đã dùng cho Monte Carlo tĩnh
+mau_mc_tinh <- mo_phong_loss_danh_muc(
+  loi_suat_train, w_deu,
+  so_kich_ban = so_kich_ban_mc,
+  Z = Z_tinh
+)
+
+# Mô phỏng Loss dưới từng mô hình tĩnh để tính p-value Z2 một phía
+lay_mau_loss_tinh <- function(pp, n) {
+  if (pp == "Historical") {
+    return(sample(-loi_suat_danh_muc_train,
+                  size = n, replace = TRUE))
+  }
+  if (pp == "Variance-Covariance") {
+    return(-rnorm(n,
+                  mean = mean(loi_suat_danh_muc_train),
+                  sd = sd(loi_suat_danh_muc_train)))
+  }
+  if (pp == "Parametric Student-t") {
+    return(-(fit_t_danh_muc$mu +
+               fit_t_danh_muc$scale *
+               rt(n, df = fit_t_danh_muc$df)))
+  }
+  if (pp == "Monte Carlo") {
+    return(sample(mau_mc_tinh, size = n, replace = TRUE))
+  }
+  stop("Phuong phap khong hop le.")
+}
+
+B_tinh <- 20000L
+bang_tinh$P_Z2_AS <- NA_real_
+set.seed(2026)
+
+for (pp in unique(bang_tinh$Phuong_phap)) {
+  vi_tri <- which(bang_tinh$Phuong_phap == pp)
+  z2_gia_lap <- matrix(
+    NA_real_, nrow = B_tinh, ncol = length(vi_tri)
+  )
+
+  # Chia lô để không cần giữ mọi đường mô phỏng trong bộ nhớ
+  for (dau in seq.int(1L, B_tinh, by = 500L)) {
+    luot <- dau:min(B_tinh, dau + 499L)
+    loss_gia_lap <- matrix(
+      lay_mau_loss_tinh(pp, length(luot) * n_tinh),
+      nrow = length(luot)
+    )
+
+    for (j in seq_along(vi_tri)) {
+      i <- vi_tri[j]
+      z2_gia_lap[luot, j] <-
+        rowSums(loss_gia_lap *
+                  (loss_gia_lap > bang_tinh$VaR[i])) /
+        (n_tinh * (1 - bang_tinh$Muc_tin_cay[i]) *
+           bang_tinh$CVaR[i]) - 1
+    }
+  }
+
+  for (j in seq_along(vi_tri)) {
+    i <- vi_tri[j]
+    bang_tinh$P_Z2_AS[i] <-
+      (1 + sum(z2_gia_lap[, j] >= bang_tinh$Z2_AS[i])) /
+      (B_tinh + 1)
+  }
+}
+
+bang_tinh <- bang_tinh[
+  order(bang_tinh$Muc_tin_cay, bang_tinh$FZ0_TB),
+  , drop = FALSE
+]
+
+bang_tinh$Hang_FZ0 <- ave(
+  bang_tinh$FZ0_TB,
+  bang_tinh$Muc_tin_cay,
+  FUN = function(x) rank(x, ties.method = "first")
+)
+
+bang_in_tinh <- data.frame(
+  Muc_tin_cay = bang_tinh$Muc_tin_cay,
+  Phuong_phap = bang_tinh$Phuong_phap,
+  VaR_pct = round(bang_tinh$VaR * 100, 3),
+  CVaR_pct = round(bang_tinh$CVaR * 100, 3),
+  So_ngay_vuot = bang_tinh$So_ngay_vuot,
+  Ty_le_vuot_pct = round(bang_tinh$Ty_le_vuot * 100, 2),
+  P_Kupiec = round(bang_tinh$P_Kupiec, 5),
+  Z2_AS = round(bang_tinh$Z2_AS, 4),
+  P_Z2_AS = round(bang_tinh$P_Z2_AS, 5),
+  FZ0_TB = round(bang_tinh$FZ0_TB, 6),
+  Hang_FZ0 = bang_tinh$Hang_FZ0
+)
+
+knitr::kable(bang_in_tinh, row.names = FALSE)
+```
+
+```{r ket_luan_cvar_tinh, results='asis', echo=FALSE}
+for (beta in cac_muc_tin_cay) {
+  b <- bang_tinh[
+    bang_tinh$Muc_tin_cay == beta, , drop = FALSE
+  ]
+  pp_fz0 <- b$Phuong_phap[which.min(b$FZ0_TB)]
+
+  ung_vien <- b[
+    b$P_Kupiec >= 0.05 & b$P_Z2_AS >= 0.05,
+    , drop = FALSE
+  ]
+
+  if (nrow(ung_vien) > 0) {
+    pp_uu_tien <- ung_vien$Phuong_phap[
+      which.min(ung_vien$FZ0_TB)
+    ]
+    cat(sprintf(
+      "\n**CVaR tĩnh %.0f%%:** %s có điểm FZ0 thấp nhất
+trong bốn phương pháp. Xét riêng các phương pháp chưa bị bác bỏ
+bởi cả Kupiec và Z2 ở mức ý nghĩa 5%%, **%s** có FZ0 thấp nhất.
+Vì vậy có thể ưu tiên %s cho mức tin cậy này. \n\n",
+      beta * 100, pp_fz0, pp_uu_tien, pp_uu_tien
+    ))
+  } else {
+    cat(sprintf(
+      "\n**CVaR tĩnh %.0f%%:** Không phương pháp nào đồng thời
+chưa bị bác bỏ bởi Kupiec và Z2 ở mức ý nghĩa 5%%.
+**%s** có FZ0 thấp nhất về mặt điểm số, nhưng chưa đủ
+cơ sở chọn một phương pháp tĩnh đáp ứng cả hai kiểm định.\n\n",
+      beta * 100, pp_fz0
+    ))
+  }
+}
+```
+
+# Phân tích độ nhạy
+
+## 31. Độ nhạy CVaR theo mức tin cậy
+
+```{r}
+danh_sach_beta_nhay <- c(0.90, 0.95, 0.975, 0.99)
+loss_mc_danh_muc_train <- mo_phong_loss_danh_muc(loi_suat_train, w_deu, so_kich_ban = so_kich_ban_mc,
+    Z = Z_tinh)
+bang_do_nhay_beta <- data.frame()
+for (beta in danh_sach_beta_nhay) {
+  historical <- tinh_historical(loi_suat_danh_muc_train, beta)
+  normal <- tinh_normal(loi_suat_danh_muc_train, beta)
+  student_t <- tinh_student_t_tu_fit(fit_t_danh_muc, beta)
+  monte_carlo <- tinh_rui_ro_tu_loss(loss_mc_danh_muc_train, beta)
+  dong <- data.frame(Muc_tin_cay = rep(beta, 4), Phuong_phap = c("Historical", "Variance-Covariance",
+      "Parametric Student-t", "Monte Carlo"), VaR = c(historical["VaR"], normal["VaR"], student_t["VaR"],
+      monte_carlo["VaR"]), CVaR = c(historical["CVaR"], normal["CVaR"], student_t["CVaR"],
+      monte_carlo["CVaR"]))
+  bang_do_nhay_beta <- rbind(bang_do_nhay_beta, dong)
+}
+bang_do_nhay_beta_phan_tram <- bang_do_nhay_beta
+bang_do_nhay_beta_phan_tram$VaR <- bang_do_nhay_beta_phan_tram$VaR * 100
+bang_do_nhay_beta_phan_tram$CVaR <- bang_do_nhay_beta_phan_tram$CVaR * 100
+print(bang_do_nhay_beta_phan_tram[, c("Muc_tin_cay", "Phuong_phap", "CVaR")])
+```
+
+```{r}
+phuong_phap <- c("Historical", "Variance-Covariance", "Parametric Student-t", "Monte Carlo")
+ma_tran_cvar_beta <- sapply(phuong_phap, function(pp) {
+    bang_do_nhay_beta$CVaR[bang_do_nhay_beta$Phuong_phap == pp] * 100
+  })
+matplot(danh_sach_beta_nhay * 100, ma_tran_cvar_beta, type = "b", pch = 16, lty = 1, col = c("steelblue",
+    "orange", "darkgreen", "purple"),
+    xlab = "Mức tin cậy (%)",
+    ylab = "CVaR hằng ngày (%)",
+    main = "Độ nhạy của CVaR theo mức tin cậy - TRAIN")
+legend("topleft", legend = phuong_phap, col = c("steelblue", "orange", "darkgreen", "purple"), lty = 1,
+    pch = 16, cex = 0.75, bty = "n")
+```
+
+## 32. Độ nhạy theo số kịch bản Monte Carlo
+
+```{r}
+danh_sach_kich_ban <- c(1000, 5000, 10000, 50000, 100000)
+bang_hoi_tu_mc <- data.frame()
+for (S in danh_sach_kich_ban) {
+  loss_mc <- mo_phong_loss_danh_muc(loi_suat_train, w_deu, so_kich_ban = S, Z = Z_tinh)
+  risk_mc <- tinh_rui_ro_tu_loss(loss_mc, beta = beta_chinh)
+  bang_hoi_tu_mc <- rbind(bang_hoi_tu_mc, data.frame(So_kich_ban = S, CVaR = unname(risk_mc["CVaR"])))
+}
+bang_hoi_tu_mc_phan_tram <- bang_hoi_tu_mc
+bang_hoi_tu_mc_phan_tram$CVaR <- bang_hoi_tu_mc_phan_tram$CVaR * 100
+print(bang_hoi_tu_mc_phan_tram)
+```
+
+```{r}
+plot(bang_hoi_tu_mc$So_kich_ban, bang_hoi_tu_mc$CVaR * 100, type = "b", pch = 16, col = "darkred", log = "x",
+    xlab = "Số kịch bản Monte Carlo (thang log)",
+    ylab = "CVaR 95% hằng ngày (%)",
+    main = "Sự hội tụ của CVaR Monte Carlo - TRAIN")
+```
+
+# Backtesting ngoài mẫu
+
+## 33. Backtesting cuốn chiếu trên tập TEST
+
+```{r}
+backtest_cvar_rolling <- function(R_full, portfolio_return, dates, idx_test, w, cua_so = 500,
+    beta_list = c(0.95, 0.99), so_kich_ban_mc = 20000, Z_mc = NULL, seed = 123,
+    so_lan_as = 20000, seed_as = 2026) {
+  R_full <- as.matrix(R_full)
+  portfolio_return <- as.numeric(portfolio_return)
+  if (nrow(R_full) != length(portfolio_return) || length(dates) != length(portfolio_return)) {
+    stop(paste("R_full, portfolio_return", "va dates khong cung do dai."))
+  }
+  if (min(idx_test) <= cua_so) {
+    stop(paste("Khong du du lieu TRAIN", "cho cua so backtesting."))
+  }
+  ket_qua <- list()
+  dem <- 1
+  ten_pp <- c("Historical", "Variance-Covariance", "Parametric Student-t", "Monte Carlo")
+  tao_bang_as <- function() {
+    setNames(lapply(ten_pp, function(pp) {
+      setNames(lapply(beta_list, function(beta) numeric(so_lan_as)), as.character(beta_list))
+    }), ten_pp)
+  }
+  tong_as <- tao_bang_as()
+  dem_as <- tao_bang_as()
+  set.seed(seed_as)
+  for (k in seq_along(idx_test)) {
+    i <- idx_test[k]
+    chi_so_cua_so <- (i - cua_so):(i - 1)
+    mau_uoc_luong <- portfolio_return[chi_so_cua_so]
+    R_cua_so <- R_full[chi_so_cua_so, , drop = FALSE]
+    loss_thuc_te <- -portfolio_return[i]
+    fit_t <- uoc_luong_student_t(mau_uoc_luong)
+    loss_mc <- mo_phong_loss_danh_muc(R_cua_so, w, so_kich_ban = so_kich_ban_mc, Z = Z_mc, seed = seed + i)
+    # Moi cot ngau nhien la mot gia dinh ngay TEST theo phan phoi du bao cua ngay i.
+    loss_gia <- list(Historical = sample(-mau_uoc_luong, so_lan_as, replace = TRUE),
+        `Variance-Covariance` = -(mean(mau_uoc_luong) + sd(mau_uoc_luong) * rnorm(so_lan_as)),
+        `Parametric Student-t` = -(fit_t$mu + fit_t$scale * rt(so_lan_as, df = fit_t$df)),
+        `Monte Carlo` = sample(loss_mc, so_lan_as, replace = TRUE))
+    for (beta in beta_list) {
+      historical <- tinh_historical(mau_uoc_luong, beta)
+      normal <- tinh_normal(mau_uoc_luong, beta)
+      student_t <- tinh_student_t_tu_fit(fit_t, beta)
+      monte_carlo <- tinh_rui_ro_tu_loss(loss_mc, beta)
+      danh_sach_risk <- list(Historical = historical, `Variance-Covariance` = normal,
+          `Parametric Student-t` = student_t, `Monte Carlo` = monte_carlo)
+      for (pp in names(danh_sach_risk)) {
+        risk <- danh_sach_risk[[pp]]
+        khoa <- as.character(beta)
+        vuot_gia <- loss_gia[[pp]] > unname(risk["VaR"])
+        tong_as[[pp]][[khoa]] <- tong_as[[pp]][[khoa]] +
+            loss_gia[[pp]] * vuot_gia / unname(risk["CVaR"])
+        dem_as[[pp]][[khoa]] <- dem_as[[pp]][[khoa]] + vuot_gia
+        ket_qua[[dem]] <- data.frame(Date = dates[i], Loss_thuc_te = loss_thuc_te, Muc_tin_cay = beta,
+            Phuong_phap = pp, VaR = unname(risk["VaR"]), CVaR = unname(risk["CVaR"]))
+        dem <- dem + 1
+      }
+    }
+    if (k %% 100 == 0) {
+      cat("Da backtest:", k, "tren", length(idx_test), "ngay TEST\n")
+    }
+  }
+  ket_qua <- do.call(rbind, ket_qua)
+  rownames(ket_qua) <- NULL
+  attr(ket_qua, "AS_null") <- list(tong = tong_as, dem = dem_as, so_lan = so_lan_as)
+  ket_qua
+}
+ket_qua_backtest <- backtest_cvar_rolling(R_full = loi_suat, portfolio_return = loi_suat_danh_muc,
+    dates = ngay_loi_suat, idx_test = idx_test, w = w_deu, cua_so = cua_so_backtest,
+    beta_list = cac_muc_tin_cay, so_kich_ban_mc = so_kich_ban_backtest, Z_mc = Z_dong,
+    seed = 123, so_lan_as = 20000, seed_as = 2026)
+```
+
+## 34. Đánh giá ngoài mẫu bằng bảy chỉ tiêu
+
+VaR dùng để xác định ngày vượt ngưỡng và kiểm định Kupiec; trọng tâm đánh giá CVaR là Z1, Z2 và Strict ESR. CC và FZ0 đánh giá đồng thời cặp VaR–CVaR. Mọi so sánh dùng cùng tập TEST ở từng mức tin cậy, gồm bốn phương pháp: Historical, Variance-Covariance, Parametric Student-t và Monte Carlo.
+
+Với quy ước Loss dương, Z1 và Z2 gần 0 hơn là đối chiếu mô tả; p-value Z1/Z2 được ước lượng **một phía** bằng 20.000 đường đi sinh từ phân phối dự báo từng ngày. Đây là mô phỏng dưới mô hình dự báo, không phải bootstrap theo khối trên dữ liệu TEST.
+
+```{r}
+kiem_dinh_kupiec <- function(so_vuot, so_ngay, beta) {
+  p0 <- 1 - beta
+  p_mau <- so_vuot / so_ngay
+  log_hang <- function(k, p) if (k == 0) 0 else k * log(p)
+  log_h0 <- log_hang(so_vuot, p0) + log_hang(so_ngay - so_vuot, 1 - p0)
+  log_h1 <- log_hang(so_vuot, p_mau) + log_hang(so_ngay - so_vuot, 1 - p_mau)
+  LR <- max(0, 2 * (log_h1 - log_h0))
+  pchisq(LR, df = 1, lower.tail = FALSE)
+}
+tong_hop_backtest <- function(du_lieu_backtest) {
+  null_as <- attr(du_lieu_backtest, "AS_null")
+  if (is.null(null_as)) stop("Thieu mo phong duoi gia thuyet H0 cua Acerbi-Szekely.")
+  bang_tong_hop <- data.frame()
+  beta_list <- sort(unique(du_lieu_backtest$Muc_tin_cay))
+  pp_list <- unique(du_lieu_backtest$Phuong_phap)
+  for (beta in beta_list) {
+    for (pp in pp_list) {
+      temp <- du_lieu_backtest[du_lieu_backtest$Muc_tin_cay == beta & du_lieu_backtest$Phuong_phap == pp, ,
+          drop = FALSE]
+      so_du_bao <- nrow(temp)
+      # VaR chi dung de xac dinh ngay duoi (Loss > VaR)
+      vi_pham <- temp$Loss_thuc_te > temp$VaR
+      so_vi_pham <- sum(vi_pham)
+      # Z2 (Acerbi-Szekely): tinh tren toan bo ngay, ~0 la tot, > 0 la danh gia thap rui ro
+      z2 <- mean(temp$Loss_thuc_te * vi_pham / ((1 - beta) * temp$CVaR)) - 1
+      # Z1 dung rieng cac ngay Loss > VaR.
+      z1 <- if (so_vi_pham > 0) mean(
+          temp$Loss_thuc_te[vi_pham] / temp$CVaR[vi_pham]) - 1 else NA_real_
+      khoa <- as.character(beta)
+      tong_null <- null_as$tong[[pp]][[khoa]]
+      dem_null <- null_as$dem[[pp]][[khoa]]
+      z2_null <- tong_null / (so_du_bao * (1 - beta)) - 1
+      z1_null <- ifelse(dem_null > 0, tong_null / dem_null - 1, NA_real_)
+      # Cong 1 de khong ghi p-value bang 0 khi so lan mo phong huu han.
+      p_z2 <- (1 + sum(z2_null >= z2)) / (1 + length(z2_null))
+      p_z1 <- if (is.na(z1)) NA_real_ else
+          (1 + sum(z1_null >= z1, na.rm = TRUE)) / (1 + sum(!is.na(z1_null)))
+      p_kupiec <- kiem_dinh_kupiec(so_vi_pham, so_du_bao, beta)
+      dong <- data.frame(Muc_tin_cay = beta, Phuong_phap = pp,
+          So_du_bao = so_du_bao, So_ngay_duoi = so_vi_pham,
+          Ty_le_ngay_duoi = so_vi_pham / so_du_bao,
+          Z1_AS = z1, P_Z1_AS = p_z1,
+          Z2_AS = z2, P_Z2_AS = p_z2, P_Kupiec = p_kupiec)
+      bang_tong_hop <- rbind(bang_tong_hop, dong)
+    }
+  }
+  rownames(bang_tong_hop) <- NULL
+  bang_tong_hop
+}
+bang_backtest <- tong_hop_backtest(ket_qua_backtest)
+```
+
+### 1. Kupiec: tần suất vượt VaR
+
+Kiểm định tỷ lệ ngày có `Loss > VaR` so với tỷ lệ kỳ vọng `1 - beta`; p-value tính theo phân phối chi bình phương với một bậc tự do.
+
+```{r}
+for (beta in cac_muc_tin_cay) {
+  b <- bang_backtest[bang_backtest$Muc_tin_cay == beta, , drop = FALSE]
+  bang_in <- b[, c("Phuong_phap", "So_du_bao", "So_ngay_duoi",
+                  "Ty_le_ngay_duoi", "P_Kupiec")]
+  bang_in$Ty_le_ngay_duoi <- round(100 * bang_in$Ty_le_ngay_duoi, 4)
+  names(bang_in)[4] <- "Ty_le_vuot_pct"
+  bang_in$P_Kupiec <- round(bang_in$P_Kupiec, 4)
+  cat("\nKUPIEC", beta * 100, "%:\n")
+  print(bang_in, row.names = FALSE)
+  p_max <- max(b$P_Kupiec)
+  dong_hang <- b$Phuong_phap[abs(b$P_Kupiec - p_max) < 1e-10]
+  chua_bac_bo <- b$Phuong_phap[b$P_Kupiec >= 0.05]
+  cat("Ket luan", beta * 100, "%: p-value cao nhat la",
+      sprintf("%.4f", p_max), "o", paste(dong_hang, collapse = " va "), ".\n")
+  cat("Chua bi bac bo: ", if (length(chua_bac_bo))
+      paste(chua_bac_bo, collapse = ", ") else "khong co", ".\n", sep = "")
+}
+```
+
+**Diễn giải Kupiec:** Các phương pháp cùng p-value có thể cùng số lần vượt VaR; p-value lớn hơn không tự chứng minh CVaR dự báo tốt hơn.
+
+### 2. Z1 Acerbi–Székely: lỗ trong các ngày vượt VaR
+
+Z1 là trung bình `Loss/CVaR - 1` tính riêng trên các ngày `Loss > VaR`. So sánh độ gần 0 và đọc kèm p-value một phía, số ngày vượt ở bảng Kupiec.
+
+```{r}
+for (beta in cac_muc_tin_cay) {
+  b <- bang_backtest[bang_backtest$Muc_tin_cay == beta, , drop = FALSE]
+  bang_in <- b[, c("Phuong_phap", "Z1_AS", "P_Z1_AS")]
+  bang_in$Z1_AS <- round(bang_in$Z1_AS, 6)
+  bang_in$P_Z1_AS <- round(bang_in$P_Z1_AS, 4)
+  cat("\nZ1 ACERBI-SZEKELY", beta * 100, "%:\n")
+  print(bang_in, row.names = FALSE)
+  thu_tu <- order(abs(b$Z1_AS), na.last = TRUE)
+  if (length(thu_tu) >= 2L && is.finite(b$Z1_AS[thu_tu[1]])) {
+    i <- thu_tu[1]
+    j <- thu_tu[2]
+    cat("Ket luan", beta * 100, "%:", b$Phuong_phap[i],
+        "gan 0 nhat (Z1 =", sprintf("%.6f", b$Z1_AS[i]),
+        ", p =", sprintf("%.4f", b$P_Z1_AS[i]), "); ke tiep la",
+        b$Phuong_phap[j], "(Z1 =", sprintf("%.6f", b$Z1_AS[j]),
+        ", p =", sprintf("%.4f", b$P_Z1_AS[j]), ").\n")
+  } else cat("Ket luan: khong du ngay vuot VaR de tinh Z1.\n")
+}
+```
+
+**Diễn giải Z1:** Độ gần 0 là mức phù hợp mô tả trên *các ngày vượt ngưỡng của từng phương pháp*; p-value một phía không phát hiện sai lệch theo chiều ngược lại.
+
+### 3. Z2 Acerbi–Székely: toàn bộ tập TEST
+
+Z2 dùng cả ngày không vượt VaR trong mẫu TEST. Chỉ gọi là “chưa bị bác bỏ” nếu p-value mô phỏng một phía đạt 0,05; Z2 gần 0 là so sánh mô tả.
+
+```{r}
+for (beta in cac_muc_tin_cay) {
+  b <- bang_backtest[bang_backtest$Muc_tin_cay == beta, , drop = FALSE]
+  bang_in <- b[, c("Phuong_phap", "Z2_AS", "P_Z2_AS")]
+  bang_in$Z2_AS <- round(bang_in$Z2_AS, 6)
+  bang_in$P_Z2_AS <- round(bang_in$P_Z2_AS, 4)
+  cat("\nZ2 ACERBI-SZEKELY", beta * 100, "%:\n")
+  print(bang_in, row.names = FALSE)
+  dat <- which(is.finite(b$P_Z2_AS) & b$P_Z2_AS >= 0.05)
+  if (length(dat)) {
+    i <- dat[which.min(abs(b$Z2_AS[dat]))]
+    cat("Ket luan", beta * 100, "%:",
+        if (length(dat) == 1L) "chi" else "trong nhom chua bi bac bo,",
+        b$Phuong_phap[i], "chua bi bac bo va gan 0 nhat (Z2 =",
+        sprintf("%.6f", b$Z2_AS[i]), ", p =",
+        sprintf("%.4f", b$P_Z2_AS[i]), ").\n")
+  } else cat("Ket luan", beta * 100,
+             "%: khong phuong phap nao co p-value Z2 tu 0,05 tro len.\n")
+  h <- which(b$Phuong_phap == "Historical")
+  if (beta == 0.99 && length(h) == 1L)
+    cat("Historical: p Z2 =", sprintf("%.4f", b$P_Z2_AS[h]),
+        if (b$P_Z2_AS[h] < 0.05) "< 0,05, bi bac bo.\n"
+        else ">= 0,05, chua bi bac bo.\n")
+}
+```
+
+**Diễn giải Z2:** Kết quả 99% nằm sát ngưỡng 0,05 nên cần ghi đúng p-value sau mỗi lần chạy. Quy trình này sinh các đường đi giả định từ mô hình dự báo; cách gọi “bootstrap p-value” cho phép tính hiện tại dễ gây hiểu lầm.
+
+### Tính Strict ESR và Conditional Calibration
+
+Strict ESR dùng p-value tiệm cận hai phía (`B = 0`). CC simple và CC general là kiểm định đồng thời VaR–ES; CC general thêm độ lệch chuẩn danh mục từ 500 ngày *trước* từng ngày dự báo, không đổi các dự báo. Đầu vào dùng `r=-Loss`, `q=-VaR`, `e=-CVaR`, `alpha=1-beta`.
+
+```{r}
+if (!requireNamespace("esback", quietly = TRUE)) {
+  stop("Can goi esback de tinh ESR/CC. Chay install.packages('esback') trong RStudio roi Knit lai.")
+}
+lay_p_gia_tri <- function(kq, ten) {
+  p <- kq[[ten]]
+  if (length(p) != 1L || !is.finite(p) || p < 0 || p > 1) {
+    stop(paste("Khong co p-value hop le:", ten))
+  }
+  as.numeric(p)
+}
+bang_es_backtest <- do.call(rbind, lapply(cac_muc_tin_cay, function(beta) {
+  do.call(rbind, lapply(unique(ket_qua_backtest$Phuong_phap), function(pp) {
+    temp <- ket_qua_backtest[ket_qua_backtest$Muc_tin_cay == beta &
+        ket_qua_backtest$Phuong_phap == pp, , drop = FALSE]
+    temp <- temp[order(temp$Date), , drop = FALSE]
+    vitri <- match(temp$Date, ngay_loi_suat)
+    if (anyNA(vitri) || any(vitri <= cua_so_backtest)) {
+      stop("Khong ghep duoc ngay TEST de tinh bien phu tro CC.")
+    }
+    s_roll <- vapply(vitri, function(i) {
+      sd(loi_suat_danh_muc[(i - cua_so_backtest):(i - 1L)])
+    }, numeric(1))
+    if (any(!is.finite(s_roll) | s_roll <= 0)) stop("Bien ty le s_t khong hop le.")
+    r <- -temp$Loss_thuc_te
+    q <- -temp$VaR
+    e <- -temp$CVaR
+    loi <- character(0)
+    p_esr <- tryCatch({
+      kq <- esback::esr_backtest(r = r, e = e, alpha = 1 - beta,
+                                version = 1, B = 0)
+      lay_p_gia_tri(kq, "pvalue_twosided_asymptotic")
+    }, error = function(err) {
+      loi <<- c(loi, paste("ESR:", conditionMessage(err)))
+      NA_real_
+    })
+    p_cc_simple <- tryCatch({
+      kq <- esback::cc_backtest(r = r, q = q, e = e,
+                               alpha = 1 - beta, hommel = TRUE)
+      lay_p_gia_tri(kq, "pvalue_twosided_simple")
+    }, error = function(err) {
+      loi <<- c(loi, paste("CC simple:", conditionMessage(err)))
+      NA_real_
+    })
+    p_cc_general <- tryCatch({
+      kq <- esback::cc_backtest(r = r, q = q, e = e,
+                               s = s_roll, alpha = 1 - beta, hommel = TRUE)
+      lay_p_gia_tri(kq, "pvalue_twosided_general")
+    }, error = function(err) {
+      loi <<- c(loi, paste("CC general:", conditionMessage(err)))
+      NA_real_
+    })
+    data.frame(Muc_tin_cay = beta, Phuong_phap = pp,
+        P_ESR = p_esr,
+        P_CC_simple = p_cc_simple,
+        P_CC_general = p_cc_general,
+        Loi_neu_co = paste(loi, collapse = " | "))
+  }))
+}))
+rownames(bang_es_backtest) <- NULL
+```
+
+### 4. Strict ESR: kiểm định riêng ES
+
+```{r}
+for (beta in cac_muc_tin_cay) {
+  b <- bang_es_backtest[bang_es_backtest$Muc_tin_cay == beta, , drop = FALSE]
+  cat("\nSTRICT ESR", beta * 100, "%:\n")
+  print(data.frame(Phuong_phap = b$Phuong_phap,
+                   P_ESR = round(b$P_ESR, 6)), row.names = FALSE)
+  ord <- order(b$P_ESR, decreasing = TRUE, na.last = TRUE)
+  if (length(ord) >= 2L && is.finite(b$P_ESR[ord[1]])) {
+    i <- ord[1]; j <- ord[2]
+    cat("Ket luan", beta * 100, "%: p-value cao nhat la",
+        b$Phuong_phap[i], "=", sprintf("%.6f", b$P_ESR[i]),
+        "; ke tiep la", b$Phuong_phap[j], "=",
+        sprintf("%.6f", b$P_ESR[j]), ".\n")
+  }
+  dat <- b$Phuong_phap[is.finite(b$P_ESR) & b$P_ESR >= 0.05]
+  cat("Chua bi bac bo: ", if (length(dat)) paste(dat, collapse = ", ")
+      else "khong co", ".\n", sep = "")
+}
+```
+
+**Diễn giải Strict ESR:** Ở 95%, ngay cả p-value cao nhất vẫn dưới 0,05 nên không phương pháp nào vượt qua kiểm định này. Ở 99%, xem nhóm chưa bị bác bỏ; p-value cao hơn không cho phép kết luận phương pháp đó tốt hơn phương pháp khác.
+
+### 5. CC simple: kiểm định đồng thời VaR–ES
+
+```{r}
+for (beta in cac_muc_tin_cay) {
+  b <- bang_es_backtest[bang_es_backtest$Muc_tin_cay == beta, , drop = FALSE]
+  cat("\nCC SIMPLE", beta * 100, "%:\n")
+  print(data.frame(Phuong_phap = b$Phuong_phap,
+                   P_CC_simple = round(b$P_CC_simple, 6)), row.names = FALSE)
+  cat("Ket luan", beta * 100, "%: p-value Historical =",
+      sprintf("%.4f", b$P_CC_simple[b$Phuong_phap == "Historical"]),
+      "; Student-t =",
+      sprintf("%.4f", b$P_CC_simple[b$Phuong_phap == "Parametric Student-t"]), ".\n")
+  dat <- b$Phuong_phap[is.finite(b$P_CC_simple) & b$P_CC_simple >= 0.05]
+  cat("Chua bi bac bo: ", if (length(dat)) paste(dat, collapse = ", ")
+      else "khong co", ".\n", sep = "")
+}
+```
+
+**Diễn giải CC simple:** So sánh hai p-value Historical và Student-t theo từng mức tin cậy; cả hai trên 0,05 thì đều chưa bị bác bỏ..
+
+### 6. CC general: thêm độ lệch chuẩn trượt
+
+```{r}
+for (beta in cac_muc_tin_cay) {
+  b <- bang_es_backtest[bang_es_backtest$Muc_tin_cay == beta, , drop = FALSE]
+  cat("\nCC GENERAL", beta * 100, "%:\n")
+  print(data.frame(Phuong_phap = b$Phuong_phap,
+                   P_CC_general = round(b$P_CC_general, 6)), row.names = FALSE)
+  cat("Ket luan", beta * 100, "%: p-value Historical =",
+      sprintf("%.4f", b$P_CC_general[b$Phuong_phap == "Historical"]),
+      "; Student-t =",
+      sprintf("%.4f", b$P_CC_general[b$Phuong_phap == "Parametric Student-t"]), ".\n")
+  dat <- b$Phuong_phap[is.finite(b$P_CC_general) & b$P_CC_general >= 0.05]
+  cat("Chua bi bac bo: ", if (length(dat)) paste(dat, collapse = ", ")
+      else "khong co", ".\n", sep = "")
+}
+```
+
+**Diễn giải CC general:** Biến tỷ lệ trượt chỉ dùng cho kiểm định này. Đọc riêng kết quả 95% và 99%.
+
+### 7. FZ0 trung bình: điểm dự báo VaR–CVaR
+
+FZ0 là điểm đánh giá **đồng thời** cặp VaR–CVaR trên cùng ngày TEST, theo [Fissler–Ziegel (2016)](https://research.wu.ac.at/en/publications/expected-shortfall-is-jointly-elicitable-with-value-at-risk-impli-3/) và [Patton–Ziegel–Chen (2019), công thức (6)](https://public.econ.duke.edu/~ap172/Patton_Ziegel_Chen_ES_dec18.pdf). Với Loss $L_t$, VaR $q_t$, CVaR $c_t$ (đều theo đơn vị tỷ lệ) và $\alpha=1-\beta$:
+
+$$
+S_{FZ0,t}=\frac{\mathbf{1}\{L_t>q_t\}(L_t-q_t)}{\alpha c_t}
+            +\frac{q_t}{c_t}+\log(c_t)-1.
+$$
+
+```{r}
+diem_fz0 <- function(loss, var, cvar, beta) {
+  if (length(beta) != 1L || !is.finite(beta) || beta <= 0 || beta >= 1) {
+    stop("Muc tin cay beta phai nam trong (0, 1).")
+  }
+  if (length(loss) != length(var) || length(var) != length(cvar) ||
+      any(!is.finite(loss)) || any(!is.finite(var)) || any(!is.finite(cvar))) {
+    stop("FZ0 can du lieu Loss, VaR va CVaR huu han, cung do dai.")
+  }
+  if (any(cvar <= 0) || any(cvar < var)) {
+    stop("FZ0 can CVaR duong va CVaR khong nho hon VaR.")
+  }
+  alpha <- 1 - beta
+  (loss > var) * (loss - var) / (alpha * cvar) + var / cvar + log(cvar) - 1
+}
+
+xep_hang_theo_fz0 <- function(du_lieu_backtest) {
+  cot_can <- c("Date", "Loss_thuc_te", "Muc_tin_cay", "Phuong_phap", "VaR", "CVaR")
+  if (!all(cot_can %in% names(du_lieu_backtest))) {
+    stop("Thieu cot can thiet de tinh FZ0 trong ket_qua_backtest.")
+  }
+  ket_qua <- list()
+  for (beta in sort(unique(du_lieu_backtest$Muc_tin_cay))) {
+    ngay_moc <- NULL
+    loss_moc <- NULL
+    for (pp in unique(du_lieu_backtest$Phuong_phap)) {
+      temp <- du_lieu_backtest[du_lieu_backtest$Muc_tin_cay == beta &
+          du_lieu_backtest$Phuong_phap == pp, , drop = FALSE]
+      if (nrow(temp) == 0L || anyNA(temp$Date) || anyDuplicated(temp$Date)) {
+        stop("FZ0 can du bao duy nhat cho moi ngay TEST cua tung phuong phap.")
+      }
+      temp <- temp[order(temp$Date), , drop = FALSE]
+      if (is.null(ngay_moc)) {
+        ngay_moc <- temp$Date
+        loss_moc <- temp$Loss_thuc_te
+      } else if (!identical(temp$Date, ngay_moc) ||
+          !identical(as.numeric(temp$Loss_thuc_te), as.numeric(loss_moc))) {
+        stop("Cac phuong phap phai du bao tren cung ngay TEST va cung Loss thuc te.")
+      }
+      diem <- diem_fz0(temp$Loss_thuc_te, temp$VaR, temp$CVaR, beta)
+      ket_qua[[length(ket_qua) + 1L]] <- data.frame(
+          Muc_tin_cay = beta, Phuong_phap = pp,
+          So_ngay_TEST = nrow(temp), Diem_FZ0_TB = mean(diem))
+    }
+  }
+  bang <- do.call(rbind, ket_qua)
+  bang <- bang[order(bang$Muc_tin_cay, bang$Diem_FZ0_TB), , drop = FALSE]
+  bang$Xep_hang_FZ0 <- ave(seq_len(nrow(bang)), bang$Muc_tin_cay, FUN = seq_along)
+  rownames(bang) <- NULL
+  bang
+}
+
+bang_xep_hang_fz0 <- xep_hang_theo_fz0(ket_qua_backtest)
+```
+
+```{r}
+bang_in <- bang_xep_hang_fz0
+bang_in$Diem_FZ0_TB <- round(bang_in$Diem_FZ0_TB, 6)
+cat("\nFZ0 TREN CUNG TAP TEST (THAP HON LA TOT HON VE DIEM):\n")
+print(bang_in, row.names = FALSE)
+for (beta in cac_muc_tin_cay) {
+  b <- bang_xep_hang_fz0[bang_xep_hang_fz0$Muc_tin_cay == beta, , drop = FALSE]
+  i <- which.min(b$Diem_FZ0_TB)
+  cat("Ket luan FZ0", beta * 100, "%:", b$Phuong_phap[i],
+      "co diem trung binh thap nhat =",
+      sprintf("%.6f", b$Diem_FZ0_TB[i]), ".\n")
+}
+```
+
+**Diễn giải FZ0:** Kết luận ngay trên nêu phương pháp có điểm thấp nhất riêng ở 95% và 99%. Đây là thứ hạng **mô tả trên TEST**; nên không khẳng định phương pháp dẫn đầu hơn hẳn ba phương pháp kia với ý nghĩa thống kê. Không đối chiếu trực tiếp trị số điểm giữa mức 95% và 99%.
+
+## 35. Đồ thị backtesting ngoài mẫu ở mức 95%
+
+```{r}
+pp_list <- c("Historical", "Variance-Covariance", "Parametric Student-t", "Monte Carlo")
+mau_pp <- c("steelblue", "orange", "darkgreen", "purple")
+par(mfrow = c(2, 2), mar = c(4, 4, 3, 1))
+for (j in 1:length(pp_list)) {
+  pp <- pp_list[j]
+  temp <- ket_qua_backtest[ket_qua_backtest$Muc_tin_cay == beta_chinh & ket_qua_backtest$Phuong_phap == pp, ,
+      drop = FALSE]
+  vi_pham <- temp$Loss_thuc_te > temp$VaR
+  gioi_han_y <- range(c(temp$Loss_thuc_te, temp$VaR, temp$CVaR), na.rm = TRUE) * 100
+  plot(temp$Date, temp$Loss_thuc_te * 100, type = "l", col = "gray50", ylim = gioi_han_y,
+      xlab = "Thời gian", ylab = "Khoản lỗ (%)", main = pp)
+  lines(temp$Date, temp$VaR * 100, col = "red", lwd = 1.5)
+  lines(temp$Date, temp$CVaR * 100, col = mau_pp[j], lwd = 1.5, lty = 2)
+  points(temp$Date[vi_pham], temp$Loss_thuc_te[vi_pham] * 100, col = "black", pch = 16, cex = 0.7)
+  legend("topright", legend = c("Loss thực tế", "VaR 95%", "CVaR 95%", "Ngày vượt VaR"), col = c("gray50",
+      "red", mau_pp[j], "black"), lty = c(1, 1, 2, NA), pch = c(NA, NA, NA, 16), cex = 0.6, bty = "n")
+}
+```
+
+```{r}
+par(mfrow = c(1, 1))
+```
+## 36. Đồ thị backtesting ngoài mẫu ở mức 99%
+
+```{r do_thi_backtest_99}
+par(mfrow = c(2, 2), mar = c(4, 4, 3, 1))
+
+for (j in seq_along(pp_list)) {
+  pp <- pp_list[j]
+
+  temp <- ket_qua_backtest[
+    ket_qua_backtest$Muc_tin_cay == beta_phu &
+      ket_qua_backtest$Phuong_phap == pp,
+    , drop = FALSE
+  ]
+
+  vi_pham <- temp$Loss_thuc_te > temp$VaR
+  gioi_han_y <- range(
+    c(temp$Loss_thuc_te, temp$VaR, temp$CVaR),
+    na.rm = TRUE
+  ) * 100
+
+  plot(temp$Date, temp$Loss_thuc_te * 100,
+       type = "l", col = "gray50",
+       ylim = gioi_han_y,
+       xlab = "Thời gian", ylab = "Khoản lỗ (%)",
+       main = pp)
+
+  lines(temp$Date, temp$VaR * 100,
+        col = "red", lwd = 1.5)
+  lines(temp$Date, temp$CVaR * 100,
+        col = mau_pp[j], lwd = 1.5, lty = 2)
+
+  points(temp$Date[vi_pham],
+         temp$Loss_thuc_te[vi_pham] * 100,
+         col = "black", pch = 16, cex = 0.7)
+
+  legend("topright",
+         legend = c("Loss thực tế", "VaR 99%",
+                    "CVaR 99%", "Ngày vượt VaR"),
+         col = c("gray50", "red", mau_pp[j], "black"),
+         lty = c(1, 1, 2, NA),
+         pch = c(NA, NA, NA, 16),
+         cex = 0.6, bty = "n")
+}
+
+par(mfrow = c(1, 1))
+```
+### Kết luận và hạn chế của backtesting CVaR động
+
+Bốn phương pháp sử dụng cùng dữ liệu đầu vào, cùng danh mục tỷ trọng đều
+và cùng các ngày TEST. Các kết luận dưới đây áp dụng cho dự báo được
+ước lượng lại theo cửa sổ cuốn chiếu 500 ngày, xét riêng ở từng mức
+tin cậy.
+
+**Ở mức 95%**, Historical chưa bị bác bỏ bởi Kupiec và Z2 Acerbi–Székely, đồng thời có
+điểm FZ0 trung bình thấp nhất trong bốn phương pháp.
+Tuy nhiên, Historical bị bác bỏ bởi Strict ES;
+thực tế cả bốn phương pháp đều bị bác bỏ bởi kiểm định này ở mức 5%.
+Vì vậy, Historical là lựa chọn được ưu tiên **tương đối** ở 95%
+theo các kết quả đang xét, chứ chưa phải phương pháp vượt qua
+toàn bộ kiểm định.
+
+**Ở mức 99%**, Historical và Parametric Student-t đều chưa bị bác bỏ
+bởi Kupiec và Strict ESR. Historical có điểm FZ0 thấp nhất, còn Student-t đứng thứ hai và có
+p-value Strict ESR cao nhất. Tuy nhiên, trong lần
+ này Historical bị bác bỏ bởi Z2 ở mức ý nghĩa 5%.
+Vì vậy, Historical là lựa chọn được ưu tiên **tương đối** ở 99%
+theo các kết quả đang xét, chứ chưa phải phương pháp vượt qua
+toàn bộ kiểm định.
+
+# Minh họa các tiên đề coherent
+
+## 37. Minh họa bốn tiên đề coherent trên tập TRAIN
+
+```{r}
+rho_cvar <- function(loss, beta = 0.95) {
+  as.numeric(tinh_rui_ro_tu_loss(loss, beta)["CVaR"])
+}
+# Tao hai vi the ton that tu hai nhom co phieu
+loi_suat_don_train <- loi_suat_don[idx_train, , drop = FALSE]
+loss_X <- -as.numeric(loi_suat_don_train[, 1:5, drop = FALSE] %*% w_deu[1:5])
+loss_Y <- -as.numeric(loi_suat_don_train[, 6:10, drop = FALSE] %*% w_deu[6:10])
+loss_tong <- loss_X + loss_Y
+# 1. Monotonicity
+loss_xau_hon <- loss_tong + abs(0.002 * sin(1:length(loss_tong)))
+mono_trai <- rho_cvar(loss_tong)
+mono_phai <- rho_cvar(loss_xau_hon)
+# 2. Translation invariance
+c_tien_mat <- 0.01
+translation_trai <- rho_cvar(loss_tong + c_tien_mat)
+translation_phai <- rho_cvar(loss_tong) + c_tien_mat
+# 3. Positive homogeneity
+lambda <- 2
+homogeneity_trai <- rho_cvar(lambda * loss_tong)
+homogeneity_phai <- lambda * rho_cvar(loss_tong)
+# 4. Subadditivity
+subadditivity_trai <- rho_cvar(loss_X + loss_Y)
+subadditivity_phai <- rho_cvar(loss_X) + rho_cvar(loss_Y)
+bang_coherent <- data.frame(Tien_de = c("Monotonicity", "Translation invariance", "Positive homogeneity",
+    "Subadditivity"), Ve_trai = c(mono_trai, translation_trai, homogeneity_trai, subadditivity_trai),
+    Ve_phai = c(mono_phai, translation_phai, homogeneity_phai, subadditivity_phai),
+    Thoa_man = c(mono_trai <= mono_phai + 0.0000000001,
+    abs(translation_trai - translation_phai) < 0.0000000001,
+    abs(homogeneity_trai - homogeneity_phai) < 0.0000000001,
+    subadditivity_trai <= subadditivity_phai + 0.0000000001))
+bang_coherent$Ve_trai <- round(bang_coherent$Ve_trai * 100, 6)
+bang_coherent$Ve_phai <- round(bang_coherent$Ve_phai * 100, 6)
+print(bang_coherent)
+```
+
+## 38. VaR chỉ được sử dụng để so sánh
+
+```{r}
+rho_var <- function(loss, beta = 0.95) {
+  as.numeric(quantile(loss, probs = beta, type = 1))
+}
+bang_duoi_cong <- data.frame(Thuoc_do = c("VaR", "CVaR"), Rui_ro_danh_muc = c(rho_var(loss_X + loss_Y),
+    rho_cvar(loss_X + loss_Y)), Tong_rui_ro_hai_nhom = c(rho_var(loss_X) + rho_var(loss_Y),
+    rho_cvar(loss_X) + rho_cvar(loss_Y)))
+bang_duoi_cong$Thoa_duoi_cong <- bang_duoi_cong$Rui_ro_danh_muc <= bang_duoi_cong$Tong_rui_ro_hai_nhom + 0.0000000001
+bang_duoi_cong[, 2:3] <- round(bang_duoi_cong[, 2:3] * 100, 6)
+print(bang_duoi_cong)
+```
+
+Kết quả `TRUE` của VaR trong bảng trên chỉ áp dụng cho hai nhóm cổ phiếu đang xét. Tiên đề dưới cộng yêu cầu bất đẳng thức phải đúng với *mọi* cặp biến khoản lỗ. Vì vậy, chỉ cần một phản ví dụ để chỉ ra rằng VaR không bảo đảm tính chất này.
+
+## 39. Phản ví dụ giải tích: VaR không bảo đảm tính dưới cộng
+
+Xét hai trái phiếu A và B độc lập. Mỗi trái phiếu mất 100 đơn vị với xác suất 4%, và không mất gì với xác suất 96%. Mỗi trái phiếu chiếm 50% danh mục, nên khoản lỗ của mỗi vị thế sau khi nhân trọng số là 50 đơn vị nếu trái phiếu đó phát sinh lỗ. Bảng dưới đây được tính trực tiếp từ phân phối của ba mức lỗ danh mục: 0, 50 và 100 đơn vị.
+
+```{r}
+rui_ro_roi_rac <- function(muc_lo, xac_suat, beta = 0.95) {
+  thu_tu <- order(muc_lo)
+  muc_lo <- muc_lo[thu_tu]
+  xac_suat <- xac_suat[thu_tu]
+  if (abs(sum(xac_suat) - 1) > 1e-10) stop("Tong xac suat phai bang 1.")
+  var <- muc_lo[which(cumsum(xac_suat) >= beta - 1e-12)[1]]
+  c(VaR = var, CVaR = var + sum(xac_suat * pmax(muc_lo - var, 0)) / (1 - beta))
+}
+p_vo_no <- 0.04
+rui_ro_nua_trai_phieu <- rui_ro_roi_rac(c(0, 50), c(1 - p_vo_no, p_vo_no))
+rui_ro_danh_muc_hai_trai_phieu <- rui_ro_roi_rac(
+  c(0, 50, 100), c((1 - p_vo_no)^2, 2 * p_vo_no * (1 - p_vo_no), p_vo_no^2))
+bang_phan_vi_du <- data.frame(
+  Thuoc_do = c("VaR 95%", "CVaR 95%"),
+  Rui_ro_danh_muc = unname(rui_ro_danh_muc_hai_trai_phieu),
+  Tong_rui_ro_hai_vi_the = unname(2 * rui_ro_nua_trai_phieu))
+bang_phan_vi_du$Thoa_duoi_cong <- bang_phan_vi_du$Rui_ro_danh_muc <=
+    bang_phan_vi_du$Tong_rui_ro_hai_vi_the + 1e-10
+print(bang_phan_vi_du)
+```
+
+VaR 95% của danh mục 50–50 là 50 đơn vị, trong khi tổng VaR 95% của hai vị thế riêng lẻ bằng 0. Vì $50 > 0$, VaR vi phạm tính dưới cộng.
+
+CVaR 95% của danh mục là 51,6 đơn vị, còn tổng CVaR 95% của hai vị thế riêng lẻ là 80 đơn vị. Vì $51{,}6 \leq 80$, CVaR thỏa tính dưới cộng trong ví dụ này. Phản ví dụ dùng phân phối khoản lỗ giả định; bảng ở Mục 37 trình bày kết quả tính trên dữ liệu cổ phiếu của nhóm.
+
+# Tối ưu danh mục theo CVaR
+
+## 40. Danh mục Min-CVaR và danh mục phương sai nhỏ nhất
+
+Với ma trận lợi suất đơn theo ngày trên tập TRAIN (`R_train_don`), khoản lỗ của danh mục có trọng số $w$ tại ngày $t$ là $L_t(w)=-R_t^\top w$. Bài toán Rockafellar–Uryasev trên $T$ kịch bản có thể viết dưới dạng quy hoạch tuyến tính:
+
+$$
+\min_{w,a,u}\quad a+\frac{1}{T(1-\beta)}\sum_{t=1}^{T}u_t
+$$
+
+với các ràng buộc $u_t\geq L_t(w)-a$, $u_t\geq 0$ cho mọi $t$, $\sum_i w_i=1$ và $w_i\geq 0$ cho mọi $i$.
+
+Ở mục này, sử dụng `constrOptim` trong R để tìm nghiệm xấp xỉ bằng hàm mục tiêu CVaR đã được làm trơn.
+
+```{r}
+R_train_don <- loi_suat_don[idx_train, , drop = FALSE]
+R_test_don <- loi_suat_don[idx_test, , drop = FALSE]
+
+tao_rang_buoc_ty_trong <- function(mu, loi_suat_muc_tieu = NULL) {
+  n <- length(mu)
+  # theta gom n-1 ty trong dau; ty trong cuoi = 1 - tong cac ty trong dau.
+  ui <- rbind(diag(n - 1), rep(-1, n - 1))
+  ci <- c(rep(0, n - 1), -1)
+  w0 <- rep(1 / n, n)
+  if (!is.null(loi_suat_muc_tieu)) {
+    if (loi_suat_muc_tieu >= max(mu)) stop("Muc tieu phai nho hon loi suat cao nhat.")
+    ui <- rbind(ui, mu[1:(n - 1)] - mu[n])
+    ci <- c(ci, loi_suat_muc_tieu - mu[n])
+    if (loi_suat_muc_tieu >= mean(mu) - 1e-12) {
+      ti_le <- (loi_suat_muc_tieu - mean(mu)) / (max(mu) - mean(mu)) + 0.01
+      ti_le <- min(0.999, max(0.01, ti_le))
+      w0 <- (1 - ti_le) * w0
+      w0[which.max(mu)] <- w0[which.max(mu)] + ti_le
+    }
+  }
+  if (any(as.numeric(ui %*% w0[1:(n - 1)] - ci) <= 0)) {
+    stop("Khong tao duoc diem khoi dau nam nghiem ngat trong mien kha thi.")
+  }
+  list(ui = ui, ci = ci, w0 = w0)
+}
+
+toi_uu_cvar_base <- function(R, beta = 0.95, loi_suat_muc_tieu = NULL, eps = 1e-6) {
+  R <- as.matrix(R)
+  n <- ncol(R)
+  mu <- colMeans(R)
+  dieu_kien <- tao_rang_buoc_ty_trong(mu, loi_suat_muc_tieu)
+  lay_w <- function(theta) c(theta[1:(n - 1)], 1 - sum(theta[1:(n - 1)]))
+  # max(x,0) xap xi boi max(x,0) + eps*log(1+exp(-|x|/eps)).
+  ham_muc_tieu <- function(theta) {
+    lo <- -as.numeric(R %*% lay_w(theta))
+    z <- lo - theta[n]
+    hang_duoi <- pmax(z, 0) + eps * log1p(exp(-abs(z) / eps))
+    theta[n] + mean(hang_duoi) / (1 - beta)
+  }
+  dao_ham <- function(theta) {
+    lo <- -as.numeric(R %*% lay_w(theta))
+    q <- plogis((lo - theta[n]) / eps)
+    qR <- as.numeric(crossprod(q, R)) / nrow(R)
+    c((qR[n] - qR[1:(n - 1)]) / (1 - beta), 1 - mean(q) / (1 - beta))
+  }
+  alpha0 <- as.numeric(quantile(-as.numeric(R %*% dieu_kien$w0), beta, type = 1))
+  theta0 <- c(dieu_kien$w0[1:(n - 1)], alpha0)
+  ui <- cbind(dieu_kien$ui, rep(0, nrow(dieu_kien$ui)))
+  ket_qua <- constrOptim(theta0, ham_muc_tieu, dao_ham,
+      ui = ui, ci = dieu_kien$ci, mu = 1e-7,
+      control = list(maxit = 1000, reltol = 1e-9), outer.iterations = 50)
+  if (ket_qua$convergence != 0) warning("Toi uu Min-CVaR chua hoi tu.")
+  w <- lay_w(ket_qua$par)
+  names(w) <- colnames(R)
+  if (!is.null(loi_suat_muc_tieu) && sum(w * mu) < loi_suat_muc_tieu - 1e-7) {
+    stop("Nghiem Min-CVaR khong dat muc loi suat yeu cau.")
+  }
+  rui_ro <- tinh_rui_ro_tu_loss(-as.numeric(R %*% w), beta)
+  list(w = w, VaR = unname(rui_ro["VaR"]), CVaR = unname(rui_ro["CVaR"]),
+       gia_tri_ham_lam_tron = ket_qua$value, hoi_tu = ket_qua$convergence)
+}
+
+toi_uu_gmv_base <- function(R, loi_suat_muc_tieu = NULL) {
+  R <- as.matrix(R)
+  n <- ncol(R)
+  mu <- colMeans(R)
+  Sigma <- cov(R)
+  dieu_kien <- tao_rang_buoc_ty_trong(mu, loi_suat_muc_tieu)
+  lay_w <- function(theta) c(theta, 1 - sum(theta))
+  ham_muc_tieu <- function(theta) {
+    w <- lay_w(theta)
+    as.numeric(crossprod(w, Sigma %*% w))
+  }
+  dao_ham <- function(theta) {
+    Sw <- 2 * as.numeric(Sigma %*% lay_w(theta))
+    Sw[1:(n - 1)] - Sw[n]
+  }
+  ket_qua <- constrOptim(dieu_kien$w0[1:(n - 1)], ham_muc_tieu, dao_ham,
+      ui = dieu_kien$ui, ci = dieu_kien$ci, mu = 1e-8,
+      control = list(maxit = 1000, reltol = 1e-9), outer.iterations = 50)
+  if (ket_qua$convergence != 0) warning("Toi uu GMV chua hoi tu.")
+  w <- lay_w(ket_qua$par)
+  names(w) <- colnames(R)
+  if (!is.null(loi_suat_muc_tieu) && sum(w * mu) < loi_suat_muc_tieu - 1e-7) {
+    stop("Nghiem GMV khong dat muc loi suat yeu cau.")
+  }
+  w
+}
+
+ket_qua_min_cvar <- toi_uu_cvar_base(R_train_don, beta_chinh)
+w_min_cvar <- ket_qua_min_cvar$w
+w_gmv <- toi_uu_gmv_base(R_train_don)
+
+# So sanh tren cung mot tap TRAIN va cung danh muc 1/N ban dau.
+bang_ty_trong_toi_uu <- data.frame(Ma = tickers, Deu = w_deu * 100,
+    GMV = w_gmv * 100, Min_CVaR_95 = w_min_cvar * 100)
+bang_ty_trong_toi_uu[, -1] <- round(bang_ty_trong_toi_uu[, -1], 3)
+print(bang_ty_trong_toi_uu)
+
+danh_gia_danh_muc <- function(R, w, ten) {
+  r <- as.numeric(R %*% w)
+  data.frame(Danh_muc = ten, Loi_suat_nam_pct = mean(r) * so_phien_nam * 100,
+      Bien_dong_nam_pct = sd(r) * sqrt(so_phien_nam) * 100,
+      CVaR_95_pct = unname(tinh_historical(r, beta_chinh)["CVaR"]) * 100)
+}
+bang_toi_uu_train <- do.call(rbind, list(
+    danh_gia_danh_muc(R_train_don, w_deu, "Deu 1/N"),
+    danh_gia_danh_muc(R_train_don, w_gmv, "GMV"),
+    danh_gia_danh_muc(R_train_don, w_min_cvar, "Min-CVaR 95%")))
+bang_toi_uu_test <- do.call(rbind, list(
+    danh_gia_danh_muc(R_test_don, w_deu, "Deu 1/N"),
+    danh_gia_danh_muc(R_test_don, w_gmv, "GMV"),
+    danh_gia_danh_muc(R_test_don, w_min_cvar, "Min-CVaR 95%")))
+cat("Tren TRAIN (uoc luong ty trong):\n")
+print(bang_toi_uu_train)
+cat("Tren TEST (giu co dinh ty trong tu TRAIN):\n")
+print(bang_toi_uu_test)
+```
+
+## 41. Đường biên Mean–Variance và Mean–CVaR
+
+Tại mỗi mức lợi suất mục tiêu trên tập TRAIN, nhóm tìm hai danh mục: một danh mục tối thiểu phương sai và một danh mục tối thiểu CVaR 95%. Hai danh mục có cùng ràng buộc: không bán khống, tổng trọng số bằng 1 và lợi suất kỳ vọng không thấp hơn mức mục tiêu.
+
+```{r}
+toi_uu_lat_cat <- function(R, beta = 0.95, muc_tieu = NULL,
+                           loai = c("CVaR", "Variance"),
+                           tol = 1e-6, so_lat_cat_toi_da = 400L) {
+  loai <- match.arg(loai)
+  S <- 100 * as.matrix(R)
+  N <- nrow(S)
+  n <- ncol(S)
+  stopifnot(N > 1, n > 0, all(is.finite(S)), beta > 0, beta < 1)
+
+  mu <- 100 * colMeans(as.matrix(R))
+  r <- if (is.null(muc_tieu)) min(mu) else 100 * muc_tieu
+  if (!is.finite(r) || r > max(mu)) {
+    stop("Muc tieu loi suat khong kha thi.")
+  }
+
+  # Các đỉnh của miền trọng số thỏa lợi suất mục tiêu.
+  V <- diag(n)[, mu >= r, drop = FALSE]
+  for (i in which(mu < r)) {
+    for (j in which(mu > r)) {
+      v <- numeric(n)
+      v[j] <- (r - mu[i]) / (mu[j] - mu[i])
+      v[i] <- 1 - v[j]
+      V <- cbind(V, v)
+    }
+  }
+
+  L <- -S %*% V
+  m <- ncol(V)
+  Q <- if (loai == "Variance") cov(L) else NULL
+
+  # Lấy đúng khối lượng đuôi, kể cả phần lẻ tại ngưỡng.
+  h <- (1 - beta) * N
+  k <- seq_len(ceiling(h))
+  p <- pmin(1, h - k + 1) / h
+
+  lat_cat <- function(lambda) {
+    if (loai == "Variance") {
+      d <- drop(Q %*% lambda)
+      return(2 * d - sum(d * lambda))
+    }
+
+    i <- order(drop(L %*% lambda), decreasing = TRUE)[k]
+    drop(crossprod(p, L[i, , drop = FALSE]))
+  }
+
+  # Giải bài toán tuyến tính nhỏ: max sum(x), A x <= 1, x >= 0.
+  simplex <- function(A) {
+    q <- nrow(A)
+    cuoi <- m + q + 1L
+    H <- rbind(cbind(A, diag(q), 1), c(rep(-1, m), rep(0, q + 1L)))
+    co_so <- m + seq_len(q)
+
+    for (i in seq_len(10000L)) {
+      vao <- setdiff(which(H[q + 1L, -cuoi] < -1e-10), co_so)[1L]
+
+      if (is.na(vao)) {
+        x <- numeric(m + q)
+        x[co_so] <- H[seq_len(q), cuoi]
+        return(list(
+          x = pmax(x[seq_len(m)], 0),
+          y = pmax(H[q + 1L, m + seq_len(q)], 0)
+        ))
+      }
+
+      hople <- which(H[seq_len(q), vao] > 1e-10)
+      if (!length(hople)) stop("Khong tim duoc pivot simplex.")
+
+      ty_le <- pmax(H[hople, cuoi], 0) / H[hople, vao]
+      dong <- hople[abs(ty_le - min(ty_le)) < 1e-10]
+      ra <- dong[which.min(co_so[dong])]
+
+      pivot <- H[ra, ] / H[ra, vao]
+      H <- H - tcrossprod(H[, vao], pivot)
+      H[ra, ] <- pivot
+      H[, vao] <- 0
+      H[ra, vao] <- 1
+      co_so[ra] <- vao
+    }
+    stop("Simplex chua hoi tu.")
+  }
+
+  lambda <- rep(1 / m, m)
+  G <- NULL
+  U <- Inf
+  D <- -Inf
+
+  for (it in seq_len(so_lat_cat_toi_da)) {
+    g <- lat_cat(lambda)
+    gia_tri <- sum(g * lambda)
+
+    if (gia_tri < U) {
+      U <- gia_tri
+      lambda_tot_nhat <- lambda
+    }
+
+    G <- rbind(G, g)
+    z <- simplex(G - min(G) + 1)
+    if (sum(z$x) <= 0 || sum(z$y) <= 0) stop("Loi tinh simplex.")
+
+    lambda <- z$x / sum(z$x)
+    D <- max(D, min(drop(crossprod(z$y / sum(z$y), G))))
+
+    if (D > U + tol) stop("Can tren va can duoi khong nhat quan.")
+
+    if (U - D <= tol) {
+      w <- setNames(drop(V %*% lambda_tot_nhat), colnames(R))
+      return(list(w = w, objective = U, gap = max(0, U - D)))
+    }
+  }
+
+  stop(sprintf("%s chua duoc xac nhan, gap = %.8g", loai, U - D))
+}
+
+kiem_tra_w <- function(w, mu, muc_tieu) {
+  if (length(w) != length(mu) || any(!is.finite(w)) ||
+      min(w) < -1e-8 || abs(sum(w) - 1) > 1e-8 ||
+      sum(w * mu) < muc_tieu - 1e-9) {
+    stop("Trong so khong thoa rang buoc tai muc tieu nay.")
+  }
+}
+
+mu_train_don <- colMeans(R_train_don)
+muc_thap <- max(sum(w_gmv * mu_train_don),
+                sum(w_min_cvar * mu_train_don))
+muc_cao <- muc_thap + 0.9 * (max(mu_train_don) - muc_thap)
+danh_sach_muc_tieu <- seq(muc_thap, muc_cao, length.out = 6)
+
+duong_bien <- NULL
+
+duong_bien <- do.call(rbind, lapply(danh_sach_muc_tieu, function(muc_tieu) {
+  fit_mv <- toi_uu_lat_cat(R_train_don, beta_chinh, muc_tieu, "Variance")
+  fit_cv <- toi_uu_lat_cat(R_train_don, beta_chinh, muc_tieu, "CVaR")
+
+  kiem_tra_w(fit_mv$w, mu_train_don, muc_tieu)
+  kiem_tra_w(fit_cv$w, mu_train_don, muc_tieu)
+
+  mv <- danh_gia_danh_muc(R_train_don, fit_mv$w, "Mean-Variance")
+  cv <- danh_gia_danh_muc(R_train_don, fit_cv$w, "Mean-CVaR")
+
+  var_mv <- mv$Bien_dong_nam_pct^2 / so_phien_nam
+  var_cv <- cv$Bien_dong_nam_pct^2 / so_phien_nam
+
+  if (abs(cv$CVaR_95_pct - fit_cv$objective) > 1e-6 ||
+      abs(var_mv - fit_mv$objective) > 1e-6 ||
+      cv$CVaR_95_pct > mv$CVaR_95_pct + 1e-5 ||
+      var_mv > var_cv + 1e-5) {
+    stop(sprintf("Can kiem tra lai nghiem tai muc tieu %.8f%%/nam.",
+                 muc_tieu * so_phien_nam * 100))
+  }
+
+  out <- rbind(mv, cv)
+  out$Muc_tieu_nam_pct <- muc_tieu * so_phien_nam * 100
+  out$Gap_CVaR_diem_pct <- c(NA_real_, fit_cv$gap)
+  out$Gap_Var_pct2 <- c(fit_mv$gap, NA_real_)
+  out
+}))
+
+print(duong_bien, row.names = FALSE, digits = 9)
+duong_mv <- duong_bien[duong_bien$Danh_muc == "Mean-Variance", ]
+duong_cv <- duong_bien[duong_bien$Danh_muc == "Mean-CVaR", ]
+par(mfrow = c(1, 2))
+plot(duong_mv$Bien_dong_nam_pct, duong_mv$Loi_suat_nam_pct, type = "b",
+    col = "steelblue", pch = 16,
+    xlim = range(duong_bien$Bien_dong_nam_pct),
+    ylim = range(duong_bien$Loi_suat_nam_pct),
+    xlab = "Biến động năm (%)", ylab = "Lợi suất năm (%)",
+    main = "Đường biên Mean–Variance")
+lines(duong_cv$Bien_dong_nam_pct, duong_cv$Loi_suat_nam_pct,
+    type = "b", col = "darkred", pch = 17)
+legend("topleft", c("Min-Variance", "Min-CVaR"), col = c("steelblue", "darkred"),
+    pch = c(16, 17), lty = 1, bty = "n", cex = 0.75)
+plot(duong_mv$CVaR_95_pct, duong_mv$Loi_suat_nam_pct, type = "b",
+    col = "steelblue", pch = 16,
+    xlim = range(duong_bien$CVaR_95_pct),
+    ylim = range(duong_bien$Loi_suat_nam_pct),
+    xlab = "CVaR 95% hằng ngày (%)", ylab = "Lợi suất năm (%)",
+    main = "Đường biên Mean–CVaR")
+lines(duong_cv$CVaR_95_pct, duong_cv$Loi_suat_nam_pct,
+    type = "b", col = "darkred", pch = 17)
+legend("topleft", c("Min-Variance", "Min-CVaR"), col = c("steelblue", "darkred"),
+    pch = c(16, 17), lty = 1, bty = "n", cex = 0.75)
+par(mfrow = c(1, 1))
+```
